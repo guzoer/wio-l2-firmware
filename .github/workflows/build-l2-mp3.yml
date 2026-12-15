@@ -147,7 +147,7 @@ jobs:
            /** Montserrat 28 (compressed) */
            #define LV_FONT_MONTSERRAT_28_COMPRESSED 0
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..31cbce6 100644
+          index e67738a..dd0cb09 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -156,6 +156,21 @@ enum ScrollDirection {
@@ -202,7 +202,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -3830,6 +3861,383 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3861,388 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -391,8 +391,12 @@ jobs:
           +
           +void TFTView_320x240::showLockScreen(void)
           +{
-          +    if (lockOverlay)
+          +    if (lockOverlay) {
+          +        lv_obj_remove_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+          +        lv_timer_resume(lockTimer);
+          +        updateLockScreen();
           +        return;
+          +    }
           +    lockOverlay = lv_obj_create(lv_layer_top());
           +    lv_obj_remove_style_all(lockOverlay);
           +    lv_obj_set_size(lockOverlay, lv_pct(100), lv_pct(100));
@@ -413,8 +417,9 @@ jobs:
           +    lockClock = text(&lv_font_montserrat_48, 0xffffff, LV_ALIGN_TOP_MID, 0, 34);
           +    lockDate = text(&ui_font_montserrat_14, 0xa0a0a0, LV_ALIGN_TOP_MID, 0, 94);
           +    lockMessages = text(&ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_MID, 0, 128);
-          +    lv_obj_set_size(lockMessages, 260, 46);
-          +    lv_label_set_long_mode(lockMessages, LV_LABEL_LONG_DOT);
+          +    lv_obj_set_size(lockMessages, 260, 58);
+          +    lv_label_set_long_mode(lockMessages, LV_LABEL_LONG_WRAP);
+          +    lv_obj_set_style_text_align(lockMessages, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
           +    lv_obj_set_style_bg_color(lockMessages, lv_color_hex(0x202428), LV_PART_MAIN);
           +    lv_obj_set_style_bg_opa(lockMessages, LV_OPA_COVER, LV_PART_MAIN);
           +    lv_obj_set_style_radius(lockMessages, 8, LV_PART_MAIN);
@@ -586,7 +591,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5781,7 +6189,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +6194,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -600,7 +605,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +6537,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +6542,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -626,7 +631,7 @@ jobs:
            }
            
            /**
-          @@ -6165,7 +6594,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,7 +6599,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -640,7 +645,7 @@ jobs:
            
                lv_obj_t *textLabel = lv_label_create(hiddenPanel);
                lv_group_add_obj(defaultPanelGroup, textLabel);
-          @@ -6189,10 +6623,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +6628,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -654,7 +659,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +6678,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +6683,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -669,7 +674,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6614,6 +7058,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +7063,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -677,16 +682,21 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7283,6 +7728,8 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7283,6 +7733,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                if (enabled) {
                    pendingFocusRestoreOnMainLoad = false;
                    ILOG_DEBUG("showing blank screen");
-          +        if (!lockOverlay)
+          +        if (!lockOverlay) {
           +            lockUnread = 0;
+          +        } else {
+          +            // nothing may be drawn while the panel sleeps: hide the lock screen and stop its clock
+          +            lv_obj_add_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+          +            lv_timer_pause(lockTimer);
+          +        }
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +7738,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +7748,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -703,7 +713,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7948,6 +8394,13 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,6 +8404,14 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -711,13 +721,14 @@ jobs:
           +        const char *name = nodeShortName(from);
           +        lockUnread++;
           +        lockPreview = shorten(std::string(name ? name : "?") + ": " + msg);
-          +        updateLockScreen();
+          +        if (!displaydriver->isPowersaving() && !lv_obj_has_flag(lockOverlay ? lockOverlay : objects.main_screen, LV_OBJ_FLAG_HIDDEN))
+          +            updateLockScreen();
           +    }
           +
                if (!restore) {
                    // display msg popup if not already viewing the messages
                    if (container != activeMsgContainer || activePanel != objects.messages_panel) {
-          @@ -7994,6 +8447,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +8458,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
