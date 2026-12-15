@@ -1,0 +1,823 @@
+name: Build Wio Tracker L2 (Meshtastic UI + MP3)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/build-l2-mp3.yml"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Download Meshtastic 2.8.3
+        uses: actions/checkout@v4
+        with:
+          repository: meshtastic/firmware
+          ref: v2.8.3.65961e2
+          submodules: recursive
+
+      - name: Add reply, tapback, emoji and position request to Meshtastic UI
+        run: |
+          UI="$RUNNER_TEMP/device-ui"
+          COMMIT=fb3c069926505c1d59a9ab7b547edfda9f82e70e
+          git clone https://github.com/meshtastic/device-ui "$UI"
+          git -C "$UI" checkout "$COMMIT"
+          cat > "$RUNNER_TEMP/mui.patch" <<'MUI_PATCH_END'
+          diff --git a/include/graphics/common/ChatHistory.h b/include/graphics/common/ChatHistory.h
+          index 75bfe61..6880c2b 100644
+          --- a/include/graphics/common/ChatHistory.h
+          +++ b/include/graphics/common/ChatHistory.h
+          @@ -15,6 +15,9 @@ class ChatHistory
+                   uint32_t requestId = 0;
+                   LogMessage::MsgStatus status = LogMessage::eNone;
+                   bool sent = false;
+          +        uint32_t packetId = 0;
+          +        std::string quote;
+          +        std::string reactions;
+               };
+               static constexpr size_t window = 100;
+               static constexpr size_t step = 25;
+          @@ -59,6 +62,16 @@ class ChatHistory
+                   }
+               }
+               const Entry &at(size_t index) const { return entries.at(index); }
+          +    Entry *findPacket(uint32_t packetId)
+          +    {
+          +        if (!packetId)
+          +            return nullptr;
+          +        for (auto position = entries.rbegin(); position != entries.rend(); ++position) {
+          +            if (position->packetId == packetId)
+          +                return &*position;
+          +        }
+          +        return nullptr;
+          +    }
+               size_t size() const { return entries.size(); }
+               size_t first() const { return begin; }
+               size_t last() const { return end; }
+          diff --git a/include/graphics/common/MeshtasticView.h b/include/graphics/common/MeshtasticView.h
+          index 15806b2..4f454c2 100644
+          --- a/include/graphics/common/MeshtasticView.h
+          +++ b/include/graphics/common/MeshtasticView.h
+          @@ -140,6 +140,10 @@ class MeshtasticView : public DeviceGUI
+               virtual void handlePositionResponse(uint32_t from, uint32_t request_id, int32_t rx_rssi, float rx_snr, bool isNeighbor) {}
+               virtual void packetReceived(const meshtastic_MeshPacket &p);
+               virtual void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = false) {}
+          +    // packet id and reply id of the message passed to the next newMessage() call
+          +    virtual void setMessageMeta(uint32_t packetId, uint32_t replyId) {}
+          +    // returns false if the message reacted to is not known
+          +    virtual bool addReaction(uint32_t replyId, uint32_t from, const char *emoji) { return false; }
+               virtual void restoreMessage(const LogMessage &msg) {}
+           
+               virtual void notifyRestoreMessages(int32_t percentage) {}
+          diff --git a/include/graphics/common/ViewController.h b/include/graphics/common/ViewController.h
+          index 2203d9a..bf377a7 100644
+          --- a/include/graphics/common/ViewController.h
+          +++ b/include/graphics/common/ViewController.h
+          @@ -69,6 +69,9 @@ class ViewController
+               virtual bool sendConfig(meshtastic_ModuleConfig_PaxcounterConfig &&paxCounter, uint32_t nodeId = 0);
+           
+               virtual bool sendConfig(const char ringtone[231], uint32_t nodeId = 0);
+          +    void sendThreadedMessage(uint32_t to, uint8_t ch, uint8_t hopLimit, uint32_t msgTime, uint32_t requestId, bool usePkc,
+          +                             const char *textmsg, uint32_t replyId, bool isReaction);
+          +    bool requestNodePosition(uint32_t to, uint8_t ch, uint8_t hopLimit);
+               virtual void sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit, uint32_t msgTime, uint32_t requestId, bool usePkc,
+                                            const char *textmsg);
+               virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
+          diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
+          index be3a290..76976cc 100644
+          --- a/include/graphics/view/TFT/TFTView_320x240.h
+          +++ b/include/graphics/view/TFT/TFTView_320x240.h
+          @@ -533,6 +533,27 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+               static void ui_event_mapContrastSlider(lv_event_t *e);
+               static void ui_event_mapNodeButton(lv_event_t *e);
+               static void ui_event_chatNodeButton(lv_event_t *e);
+          +
+          +    // reply, tapback, emoji and position request
+          +    void setMessageMeta(uint32_t packetId, uint32_t replyId) override;
+          +    bool addReaction(uint32_t replyId, uint32_t from, const char *emoji) override;
+          +    void createChatTools(void);
+          +    void openMessageMenu(size_t index);
+          +    void openEmojiPicker(void);
+          +    void sendReaction(size_t index, const char *emoji);
+          +    void requestPositionOf(uint32_t nodeNum);
+          +    void cancelReply(void);
+          +    void showToast(const char *text);
+          +    static void ui_event_chatBubble(lv_event_t *e);
+          +    static void ui_event_popupAction(lv_event_t *e);
+          +
+          +    uint32_t metaPacketId = 0;
+          +    uint32_t metaReplyId = 0;
+          +    uint32_t replyPacketId = 0;
+          +    lv_obj_t *replyContainer = nullptr;
+          +    std::string replyQuote;
+          +    lv_obj_t *popup = nullptr;
+          +    size_t popupIndex = 0;
+               static void ui_event_positionButton(lv_event_t *e);
+           
+               // animations
+          diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
+          index e67738a..3c9c1d4 100644
+          --- a/source/graphics/TFT/TFTView_320x240.cpp
+          +++ b/source/graphics/TFT/TFTView_320x240.cpp
+          @@ -156,6 +156,21 @@ enum ScrollDirection {
+           
+           extern const char *firmware_version;
+           
+          +namespace
+          +{
+          +// first line of a message, short enough for a quote
+          +std::string shorten(const std::string &text)
+          +{
+          +    std::string line = text.substr(0, text.find('\n'));
+          +    size_t length = 24;
+          +    if (line.size() <= length)
+          +        return line;
+          +    while (length && (line[length] & 0xC0) == 0x80)
+          +        length--;
+          +    return line.substr(0, length) + "...";
+          +}
+          +} // namespace
+          +
+           TFTView_320x240 *TFTView_320x240::gui = nullptr;
+           lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
+           uint32_t TFTView_320x240::currentNode = 0;
+          @@ -359,6 +374,8 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+               return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
+           }
+           
+          +extern "C" bool l2Mp3Toggle(); // provided by the firmware
+          +
+           TFTView_320x240 *TFTView_320x240::instance(void)
+           {
+               if (!gui) {
+          @@ -1502,6 +1519,7 @@ void TFTView_320x240::ui_events_init(void)
+               lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
+               lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
+               lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
+          +    createChatTools();
+               lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
+               lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
+               lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
+          @@ -3830,6 +3848,244 @@ void TFTView_320x240::showUrlInputArea(bool show)
+               }
+           }
+           
+          +namespace
+          +{
+          +const char *const tapbacks[] = {"\U0001F44D", "\U0001F44E", "❤",     "\U0001F602",
+          +                                "\U0001F62E", "\U0001F622", "\U0001F64F", "❓"};
+          +const char *const pickerEmojis[] = {
+          +    "\U0001F600", "\U0001F601", "\U0001F602", "\U0001F923", "\U0001F60A", "\U0001F609", "\U0001F60D", "\U0001F618",
+          +    "\U0001F60E", "\U0001F914", "\U0001F62E", "\U0001F622", "\U0001F62D", "\U0001F621", "\U0001F634", "\U0001F605",
+          +    "\U0001F44D", "\U0001F44E", "\U0001F44C", "\U0001F44B", "\U0001F64F", "\U0001F4AA", "❤",     "\U0001F525",
+          +    "\U0001F389", "\U0001F4CD", "\U0001F697", "\U0001F3E0", "☀",     "\U0001F327", "⚠",     "❓"};
+          +enum PopupAction { actClose = 100, actReply, actPosition, actCancelReply, actMusic, actInsert = 200, actTapback = 300 };
+          +
+          +lv_obj_t *popupButton(lv_obj_t *parent, const char *text, int action, int width, lv_event_cb_t cb)
+          +{
+          +    lv_obj_t *button = lv_button_create(parent);
+          +    lv_obj_set_size(button, width, 32);
+          +    lv_obj_set_style_pad_all(button, 0, LV_PART_MAIN);
+          +    lv_obj_add_event_cb(button, cb, LV_EVENT_SHORT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(action)));
+          +    lv_obj_t *label = lv_label_create(button);
+          +    lv_obj_set_style_text_font(label, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_label_set_text(label, text);
+          +    lv_obj_center(label);
+          +    return button;
+          +}
+          +
+          +lv_obj_t *popupBox(lv_obj_t **overlay, lv_event_cb_t cb)
+          +{
+          +    *overlay = lv_obj_create(lv_layer_top());
+          +    lv_obj_remove_style_all(*overlay);
+          +    lv_obj_set_size(*overlay, lv_pct(100), lv_pct(100));
+          +    lv_obj_set_style_bg_color(*overlay, lv_color_black(), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(*overlay, LV_OPA_50, LV_PART_MAIN);
+          +    lv_obj_add_flag(*overlay, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_add_event_cb(*overlay, cb, LV_EVENT_SHORT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(actClose)));
+          +
+          +    lv_obj_t *box = lv_obj_create(*overlay);
+          +    lv_obj_set_size(box, 296, LV_SIZE_CONTENT);
+          +    lv_obj_set_style_max_height(box, 220, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_all(box, 6, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_gap(box, 4, LV_PART_MAIN);
+          +    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_ROW_WRAP);
+          +    lv_obj_center(box);
+          +    return box;
+          +}
+          +} // namespace
+          +
+          +void TFTView_320x240::setMessageMeta(uint32_t packetId, uint32_t replyId)
+          +{
+          +    metaPacketId = packetId;
+          +    metaReplyId = replyId;
+          +}
+          +
+          +bool TFTView_320x240::addReaction(uint32_t replyId, uint32_t from, const char *emoji)
+          +{
+          +    for (auto &chat : chatHistories) {
+          +        auto *entry = chat.second.findPacket(replyId);
+          +        if (!entry)
+          +            continue;
+          +        const char *name = from == ownNode ? "me" : nodeShortName(from);
+          +        char fallback[8];
+          +        if (!name) {
+          +            snprintf(fallback, sizeof(fallback), "%04x", (unsigned int)(from & 0xffff));
+          +            name = fallback;
+          +        }
+          +        const std::string reaction = std::string(emoji) + " " + name;
+          +        if (entry->reactions.find(reaction) == std::string::npos) {
+          +            if (!entry->reactions.empty())
+          +                entry->reactions += "  ";
+          +            entry->reactions += reaction;
+          +            if (chat.first == activeMsgContainer && lv_obj_get_child_count(chat.first))
+          +                renderChat(chat.first, false, chat.second.first());
+          +            if (from != ownNode)
+          +                showToast(reaction.c_str());
+          +        }
+          +        return true;
+          +    }
+          +    return false;
+          +}
+          +
+          +void TFTView_320x240::createChatTools(void)
+          +{
+          +    lv_obj_t *parent = lv_obj_get_parent(objects.message_input_area);
+          +    lv_obj_set_width(objects.message_input_area, lv_pct(54));
+          +    lv_obj_t *music = popupButton(parent, "\U0001F3B5", actMusic, 26, ui_event_popupAction);
+          +    lv_obj_set_height(music, 24);
+          +    lv_obj_align(music, LV_ALIGN_BOTTOM_RIGHT, -95, -2);
+          +    lv_obj_set_style_text_font(objects.message_input_area, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    const char *const labels[] = {"\U0001F4CD", "\U0001F642"};
+          +    const int offsets[] = {-65, -35};
+          +    for (int i = 0; i < 2; i++) {
+          +        lv_obj_t *button = popupButton(parent, labels[i], actPosition + i * 1000, 26, ui_event_popupAction);
+          +        lv_obj_set_height(button, 24);
+          +        lv_obj_align(button, LV_ALIGN_BOTTOM_RIGHT, offsets[i], -2);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::openMessageMenu(size_t index)
+          +{
+          +    auto found = chatHistories.find(activeMsgContainer);
+          +    if (popup || found == chatHistories.end() || index >= found->second.size())
+          +        return;
+          +    popupIndex = index;
+          +    const auto &entry = found->second.at(index);
+          +    const uint32_t channelOrNode = (uintptr_t)activeMsgContainer->user_data;
+          +    lv_obj_t *box = popupBox(&popup, ui_event_popupAction);
+          +
+          +    // messages stored before this modification have no packet id
+          +    if (entry.packetId) {
+          +        for (int i = 0; i < (int)(sizeof(tapbacks) / sizeof(tapbacks[0])); i++)
+          +            popupButton(box, tapbacks[i], actTapback + i, 66, ui_event_popupAction);
+          +        popupButton(box, "Reply", actReply, 136, ui_event_popupAction);
+          +    }
+          +    if (entry.node || channelOrNode >= c_max_channels)
+          +        popupButton(box, "Request position", actPosition, 136, ui_event_popupAction);
+          +    if (replyPacketId)
+          +        popupButton(box, "Cancel reply", actCancelReply, 136, ui_event_popupAction);
+          +    popupButton(box, "Close", actClose, 136, ui_event_popupAction);
+          +}
+          +
+          +void TFTView_320x240::openEmojiPicker(void)
+          +{
+          +    if (popup)
+          +        return;
+          +    lv_obj_t *box = popupBox(&popup, ui_event_popupAction);
+          +    for (int i = 0; i < (int)(sizeof(pickerEmojis) / sizeof(pickerEmojis[0])); i++)
+          +        popupButton(box, pickerEmojis[i], actInsert + i, 31, ui_event_popupAction);
+          +    popupButton(box, "Close", actClose, 276, ui_event_popupAction);
+          +}
+          +
+          +void TFTView_320x240::sendReaction(size_t index, const char *emoji)
+          +{
+          +    auto found = chatHistories.find(activeMsgContainer);
+          +    if (found == chatHistories.end() || index >= found->second.size())
+          +        return;
+          +    const uint32_t replyId = found->second.at(index).packetId;
+          +    const uint32_t channelOrNode = (uintptr_t)activeMsgContainer->user_data;
+          +    uint32_t to = UINT32_MAX;
+          +    uint8_t ch = 0;
+          +    uint8_t hopLimit = db.config.lora.hop_limit;
+          +    bool usePkc = false;
+          +    if (channelOrNode < c_max_channels) {
+          +        ch = (uint8_t)channelOrNode;
+          +    } else {
+          +        to = channelOrNode;
+          +        ch = nodeChannel(to);
+          +        usePkc = nodeHasKey(to);
+          +    }
+          +    const uint32_t requestId = requests.addRequest(to, ResponseHandler::TextMessageRequest, (void *)(uintptr_t)channelOrNode);
+          +    controller->sendThreadedMessage(to, ch, hopLimit, actTime, requestId, usePkc, emoji, replyId, true);
+          +    addReaction(replyId, ownNode, emoji);
+          +}
+          +
+          +void TFTView_320x240::requestPositionOf(uint32_t nodeNum)
+          +{
+          +    if (nodeNum < c_max_channels) {
+          +        showToast("Long press a message to pick a node");
+          +        return;
+          +    }
+          +    const bool sent = controller->requestNodePosition(nodeNum, nodeChannel(nodeNum), db.config.lora.hop_limit);
+          +    showToast(sent ? "Position requested" : "Position request failed");
+          +}
+          +
+          +void TFTView_320x240::cancelReply(void)
+          +{
+          +    if (!replyPacketId)
+          +        return;
+          +    replyPacketId = 0;
+          +    replyContainer = nullptr;
+          +    lv_textarea_set_placeholder_text(objects.message_input_area, _("Enter Text ..."));
+          +}
+          +
+          +void TFTView_320x240::showToast(const char *text)
+          +{
+          +    lv_obj_t *label = lv_label_create(lv_layer_top());
+          +    lv_obj_set_style_text_font(label, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(label, lv_color_black(), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(label, LV_OPA_90, LV_PART_MAIN);
+          +    lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
+          +    lv_obj_set_style_pad_all(label, 6, LV_PART_MAIN);
+          +    lv_label_set_text(label, text);
+          +    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 30);
+          +    lv_obj_delete_delayed(label, 2500);
+          +}
+          +
+          +void TFTView_320x240::ui_event_chatBubble(lv_event_t *e)
+          +{
+          +    THIS->openMessageMenu(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+          +}
+          +
+          +void TFTView_320x240::ui_event_popupAction(lv_event_t *e)
+          +{
+          +    // ignore events bubbling up from a button to the overlay
+          +    if (lv_event_get_target(e) != lv_event_get_current_target(e))
+          +        return;
+          +    const int action = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+          +    const uint32_t channelOrNode = THIS->activeMsgContainer ? (uintptr_t)THIS->activeMsgContainer->user_data : 0;
+          +
+          +    // the two buttons beside the input field
+          +    if (!THIS->popup) {
+          +        if (action == actMusic) {
+          +            FILE *file = fopen("/sdcard/music/test.mp3", "rb");
+          +            if (!file) {
+          +                THIS->showToast("No /music/test.mp3 on SD card");
+          +                return;
+          +            }
+          +            fclose(file);
+          +            THIS->showToast(l2Mp3Toggle() ? "Music on" : "Music off");
+          +        } else if (action == actPosition)
+          +            THIS->requestPositionOf(channelOrNode);
+          +        else
+          +            THIS->openEmojiPicker();
+          +        return;
+          +    }
+          +
+          +    if (action >= actInsert && action < actTapback) {
+          +        lv_textarea_add_text(objects.message_input_area, pickerEmojis[action - actInsert]);
+          +    } else if (action >= actTapback) {
+          +        THIS->sendReaction(THIS->popupIndex, tapbacks[action - actTapback]);
+          +    } else if (action == actReply || action == actPosition) {
+          +        auto found = THIS->chatHistories.find(THIS->activeMsgContainer);
+          +        if (found != THIS->chatHistories.end() && THIS->popupIndex < found->second.size()) {
+          +            const auto &entry = found->second.at(THIS->popupIndex);
+          +            if (action == actPosition) {
+          +                THIS->requestPositionOf(entry.node ? entry.node : channelOrNode);
+          +            } else {
+          +                THIS->replyPacketId = entry.packetId;
+          +                THIS->replyContainer = THIS->activeMsgContainer;
+          +                THIS->replyQuote = "Reply: " + shorten(std::string(entry.text.c_str()));
+          +                lv_textarea_set_placeholder_text(objects.message_input_area, THIS->replyQuote.c_str());
+          +                lv_group_focus_obj(objects.message_input_area);
+          +            }
+          +        }
+          +    } else if (action == actCancelReply) {
+          +        THIS->cancelReply();
+          +    }
+          +    lv_obj_delete_async(THIS->popup);
+          +    THIS->popup = nullptr;
+          +}
+          +
+           void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
+           {
+               uint32_t nodeNum = (uintptr_t)e->user_data;
+          @@ -6124,8 +6380,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+                   if (msg[i] == CR_REPLACEMENT)
+                       msg[i] = '\n';
+           
+          +    // emojis take 4 bytes each; cut at a character boundary to fit into one packet
+          +    size_t length = strlen(msg);
+          +    if (length >= messagePayloadSize) {
+          +        length = messagePayloadSize - 1;
+          +        while (length && (msg[length] & 0xC0) == 0x80)
+          +            length--;
+          +        msg[length] = 0;
+          +    }
+          +
+          +    const uint32_t replyId = replyContainer == activeMsgContainer ? replyPacketId : 0;
+          +    metaPacketId = requestId;
+          +    metaReplyId = replyId;
+               addMessage(activeMsgContainer, actTime, requestId, msg, LogMessage::eNone);
+          -    controller->sendTextMessage(to, ch, hopLimit, actTime, requestId, usePkc, msg);
+          +    if (replyId)
+          +        controller->sendThreadedMessage(to, ch, hopLimit, actTime, requestId, usePkc, msg, replyId, false);
+          +    else
+          +        controller->sendTextMessage(to, ch, hopLimit, actTime, requestId, usePkc, msg);
+          +    cancelReply();
+           }
+           
+           /**
+          @@ -6165,7 +6437,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+               lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
+               lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
+               hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
+          -    const char *buf = entry.text.c_str();
+          +    std::string shown = entry.quote;
+          +    shown += entry.text.c_str();
+          +    if (!entry.reactions.empty())
+          +        shown += "\n" + entry.reactions;
+          +    const char *buf = shown.c_str();
+          +    const size_t index = &entry - &chatHistories[container].at(0);
+           
+               lv_obj_t *textLabel = lv_label_create(hiddenPanel);
+               lv_group_add_obj(defaultPanelGroup, textLabel);
+          @@ -6189,10 +6466,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+                   add_style_chat_message_style(textLabel);
+               } else {
+                   add_style_new_message_style(textLabel);
+          -        lv_obj_add_event_cb(textLabel, ui_event_chatNodeButton, LV_EVENT_CLICKED,
+          +        lv_obj_add_event_cb(textLabel, ui_event_chatNodeButton, LV_EVENT_SHORT_CLICKED,
+                                       reinterpret_cast<void *>(static_cast<uintptr_t>(entry.node)));
+               }
+           
+          +    lv_obj_add_event_cb(textLabel, ui_event_chatBubble, LV_EVENT_LONG_PRESSED, reinterpret_cast<void *>(index));
+          +
+               switch (entry.status) {
+               case LogMessage::eHeard:
+                   lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
+          @@ -6242,6 +6521,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+           void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
+           {
+               auto &history = chatHistories[container];
+          +    entry.packetId = entry.packetId ? entry.packetId : metaPacketId;
+          +    if (metaReplyId) {
+          +        if (const auto *original = history.findPacket(metaReplyId)) {
+          +            std::string text(original->text.c_str());
+          +            entry.quote = "> " + shorten(text) + "\n";
+          +        }
+          +    }
+          +    metaPacketId = metaReplyId = 0;
+               const size_t previousFirst = history.first();
+               const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
+               const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
+          @@ -7994,6 +8281,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+            */
+           void TFTView_320x240::restoreMessage(const LogMessage &msg)
+           {
+          +    metaReplyId = 0;
+          +    metaPacketId = msg.reserved;
+               //((uint8_t *)msg.bytes)[msg._size] = 0;
+               // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
+               //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
+          diff --git a/source/graphics/common/ViewController.cpp b/source/graphics/common/ViewController.cpp
+          index 98541c7..dca8c5e 100644
+          --- a/source/graphics/common/ViewController.cpp
+          +++ b/source/graphics/common/ViewController.cpp
+          @@ -511,9 +511,10 @@ void ViewController::sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit,
+               size_t msgLen = strlen(textmsg);
+               assert(msgLen <= (size_t)DATA_PAYLOAD_LEN);
+           
+          -    if (!messageLog.append(std::make_unique<LogMessageEnv>(myNodeNum, to, ch, msgTime, LogMessage::eDefault, false, msgLen,
+          -                                                           (const uint8_t *)textmsg),
+          -                           requestId, c_request_timeout)) {
+          +    auto record = std::make_unique<LogMessageEnv>(myNodeNum, to, ch, msgTime, LogMessage::eDefault, false, msgLen,
+          +                                                  (const uint8_t *)textmsg);
+          +    record->reserved = requestId;
+          +    if (!messageLog.append(std::move(record), requestId, c_request_timeout)) {
+                   ILOG_ERROR("Message log is shutting down; outgoing message rejected");
+                   view->textMessageStatus(requestId, LogMessage::eFailed);
+                   return;
+          @@ -525,6 +526,62 @@ void ViewController::sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit,
+               }
+           }
+           
+          +void ViewController::sendThreadedMessage(uint32_t to, uint8_t ch, uint8_t hopLimit, uint32_t msgTime, uint32_t requestId,
+          +                                         bool usePkc, const char *textmsg, uint32_t replyId, bool isReaction)
+          +{
+          +    size_t msgLen = strlen(textmsg);
+          +    if (msgLen >= messagePayloadSize)
+          +        return;
+          +
+          +    // reactions are not stored, so they do not come back as separate messages after a reboot
+          +    if (!isReaction) {
+          +        auto record = std::make_unique<LogMessageEnv>(myNodeNum, to, ch, msgTime, LogMessage::eDefault, false, msgLen,
+          +                                                      (const uint8_t *)textmsg);
+          +        record->reserved = requestId;
+          +        if (!messageLog.append(std::move(record), requestId, c_request_timeout)) {
+          +            view->textMessageStatus(requestId, LogMessage::eFailed);
+          +            return;
+          +        }
+          +    }
+          +
+          +    meshtastic_Data_payload_t payload{};
+          +    payload.size = msgLen;
+          +    memcpy(payload.bytes, textmsg, msgLen);
+          +    bool sent = client->send(
+          +        meshtastic_ToRadio{.which_payload_variant = meshtastic_ToRadio_packet_tag,
+          +                           .packet{.to = to,
+          +                                   .channel = ch,
+          +                                   .which_payload_variant = meshtastic_MeshPacket_decoded_tag,
+          +                                   .decoded{.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP,
+          +                                            .payload{payload},
+          +                                            .reply_id = replyId,
+          +                                            .emoji = isReaction ? 1u : 0u},
+          +                                   .id = requestId,
+          +                                   .hop_limit = hopLimit,
+          +                                   .want_ack = (to != 0),
+          +                                   .pki_encrypted = usePkc}});
+          +    if (!sent && !isReaction) {
+          +        messageLog.setStatus(requestId, LogMessage::eFailed, true);
+          +        view->textMessageStatus(requestId, LogMessage::eFailed);
+          +    }
+          +}
+          +
+          +bool ViewController::requestNodePosition(uint32_t to, uint8_t ch, uint8_t hopLimit)
+          +{
+          +    meshtastic_Position position{};
+          +    meshtastic_Data_payload_t payload{};
+          +    payload.size = pb_encode_to_bytes(payload.bytes, DATA_PAYLOAD_LEN, &meshtastic_Position_msg, &position);
+          +
+          +    return client->send(
+          +        meshtastic_ToRadio{.which_payload_variant = meshtastic_ToRadio_packet_tag,
+          +                           .packet{.to = to,
+          +                                   .channel = ch,
+          +                                   .which_payload_variant = meshtastic_MeshPacket_decoded_tag,
+          +                                   .decoded{.portnum = meshtastic_PortNum_POSITION_APP, .payload{payload}, .want_response = true},
+          +                                   .hop_limit = hopLimit,
+          +                                   .want_ack = false}});
+          +}
+          +
+           bool ViewController::requestPosition(uint32_t to, uint8_t ch, uint32_t requestId)
+           {
+               ILOG_DEBUG("sending position request");
+          @@ -1002,9 +1059,15 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
+                       ILOG_WARN("ignoring message with invalid channel %d", (int)p.channel);
+                       break;
+                   }
+          +        if (p.decoded.emoji && p.decoded.reply_id &&
+          +            view->addReaction(p.decoded.reply_id, p.from, (const char *)p.decoded.payload.bytes))
+          +            break;
+          +        view->setMessageMeta(p.id, p.decoded.reply_id);
+                   view->newMessage(p.from, p.to, p.channel, (const char *)p.decoded.payload.bytes, time);
+          -        if (!messageLog.append(std::make_unique<LogMessageEnv>(p.from, p.to, p.channel, time, LogMessage::eDefault, false,
+          -                                                               p.decoded.payload.size, p.decoded.payload.bytes)))
+          +        auto record = std::make_unique<LogMessageEnv>(p.from, p.to, p.channel, time, LogMessage::eDefault, false,
+          +                                                      p.decoded.payload.size, p.decoded.payload.bytes);
+          +        record->reserved = p.id;
+          +        if (!messageLog.append(std::move(record)))
+                       ILOG_ERROR("Message log is shutting down; incoming message not persisted");
+                   break;
+               }
+          @@ -1014,6 +1077,9 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
+                       // if "to" is our node then this is a reply to a requestPosition request
+                       if (p.to == myNodeNum) {
+                           view->handlePositionResponse(p.from, p.decoded.request_id, p.rx_rssi, p.rx_snr, p.hop_limit == p.hop_start);
+          +                if (position.latitude_i || position.longitude_i)
+          +                    view->updatePosition(p.from, position.latitude_i, position.longitude_i, position.altitude,
+          +                                         position.sats_in_view, position.precision_bits);
+                       } else {
+                           view->updatePosition(p.from, position.latitude_i, position.longitude_i, position.altitude, position.sats_in_view,
+                                                position.precision_bits);
+          MUI_PATCH_END
+          git -C "$UI" apply --whitespace=nowarn "$RUNNER_TEMP/mui.patch"
+          git -C "$UI" diff --stat
+          # build the firmware with the modified copy of the UI
+          OLD="https://github.com/meshtastic/device-ui/archive/$COMMIT.zip"
+          grep -qF "$OLD" platformio.ini
+          sed -i "s|$OLD|symlink://$UI|" platformio.ini
+
+      - name: Add the MP3 player to the firmware
+        run: |
+          cat > "$RUNNER_TEMP/mp3.patch" <<'MP3_PATCH_END'
+          diff --git a/src/AudioThread.h b/src/AudioThread.h
+          index 6ae2b50..d7ec231 100644
+          --- a/src/AudioThread.h
+          +++ b/src/AudioThread.h
+          @@ -13,8 +13,16 @@
+           #include <AudioFileSourcePROGMEM.h>
+           #include <AudioGeneratorRTTTL.h>
+           #include <AudioOutputI2S.h>
+          +#include <AudioGeneratorMP3.h>
+           #include <ESP8266SAM.h>
+           
+          +#include "L2Mp3Source.h"
+          +#include <freertos/FreeRTOS.h>
+          +#include <freertos/semphr.h>
+          +#include <freertos/task.h>
+          +
+          +extern volatile bool l2Mp3Wanted;
+          +
+           // A board with an I2S amplifier opts in by defining AUDIO_AMP_ENABLE(on) in its variant.h to power the
+           // amp on/off around playback (e.g. an enable pin on an I/O expander). The includes below expose the
+           // expander instances (io / mcpIoExpander) those macros typically reference.
+          @@ -40,6 +48,7 @@ class AudioThread : public concurrency::OSThread
+           
+               void beginRttl(const void *data, uint32_t len)
+               {
+          +        pauseMp3(); // alerts have priority over music
+                   ampEnable(true);
+                   setCPUFast(true);
+                   rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
+          @@ -69,12 +78,15 @@ class AudioThread : public concurrency::OSThread
+           
+                   rtttlFile = nullptr;
+           
+          -        setCPUFast(false);
+          -        ampEnable(false);
+          +        if (!mp3) {
+          +            setCPUFast(false);
+          +            ampEnable(false);
+          +        }
+               }
+           
+               void readAloud(const char *text)
+               {
+          +        pauseMp3();
+                   if (i2sRtttl != nullptr) {
+                       i2sRtttl->stop();
+                       i2sRtttl = nullptr;
+          @@ -95,6 +107,22 @@ class AudioThread : public concurrency::OSThread
+               {
+                   canSleep = true; // Assume we should not keep the board awake
+           
+          +        // codec and amplifier are only touched from this thread, the decoder task only feeds samples
+          +        const bool ringing = i2sRtttl != nullptr && i2sRtttl->isRunning();
+          +        if (mp3 && (!l2Mp3Wanted || mp3Done)) {
+          +            if (mp3Done)
+          +                l2Mp3Wanted = false;
+          +            pauseMp3();
+          +            ampEnable(false);
+          +            setCPUFast(false);
+          +        }
+          +        if (!l2Mp3Wanted)
+          +            mp3Position = 0;
+          +        else if (!mp3 && !ringing)
+          +            startMp3();
+          +        if (mp3)
+          +            canSleep = false;
+          +
+                   // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
+                   //     i2sRtttl->loop();
+                   // }
+          @@ -102,6 +130,69 @@ class AudioThread : public concurrency::OSThread
+               }
+           
+             private:
+          +    void startMp3()
+          +    {
+          +        if (!mp3Lock)
+          +            mp3Lock = xSemaphoreCreateMutex();
+          +        if (!mp3Task)
+          +            xTaskCreatePinnedToCore(decodeTask, "mp3", 8192, this, 2, &mp3Task, 1);
+          +        std::unique_ptr<L2Mp3Source> source(new L2Mp3Source("/sdcard/music/test.mp3"));
+          +        if (!source->isOpen()) {
+          +            l2Mp3Wanted = false;
+          +            return;
+          +        }
+          +        source->seek(mp3Position, SEEK_SET);
+          +        setCPUFast(true);
+          +        ampEnable(true);
+          +        std::unique_ptr<AudioGeneratorMP3> decoder(new AudioGeneratorMP3());
+          +        if (!decoder->begin(source.get(), audioOut.get())) {
+          +            l2Mp3Wanted = false;
+          +            ampEnable(false);
+          +            setCPUFast(false);
+          +            return;
+          +        }
+          +        playLeadIn();
+          +        xSemaphoreTake(mp3Lock, portMAX_DELAY);
+          +        mp3File = std::move(source);
+          +        mp3 = std::move(decoder);
+          +        mp3Done = false;
+          +        xSemaphoreGive(mp3Lock);
+          +    }
+          +
+          +    // stops the decoder and remembers where to continue
+          +    void pauseMp3()
+          +    {
+          +        if (!mp3)
+          +            return;
+          +        xSemaphoreTake(mp3Lock, portMAX_DELAY);
+          +        mp3Position = mp3Done ? 0 : mp3File->getPos();
+          +        mp3->stop();
+          +        mp3 = nullptr;
+          +        mp3File = nullptr;
+          +        mp3Done = false;
+          +        xSemaphoreGive(mp3Lock);
+          +    }
+          +
+          +    static void decodeTask(void *arg)
+          +    {
+          +        AudioThread *self = static_cast<AudioThread *>(arg);
+          +        for (;;) {
+          +            xSemaphoreTake(self->mp3Lock, portMAX_DELAY);
+          +            if (self->mp3 && !self->mp3Done && !self->mp3->loop())
+          +                self->mp3Done = true;
+          +            const bool active = self->mp3 != nullptr;
+          +            xSemaphoreGive(self->mp3Lock);
+          +            vTaskDelay(active ? 1 : pdMS_TO_TICKS(50));
+          +        }
+          +    }
+          +
+          +    std::unique_ptr<AudioGeneratorMP3> mp3;
+          +    std::unique_ptr<L2Mp3Source> mp3File;
+          +    SemaphoreHandle_t mp3Lock = nullptr;
+          +    TaskHandle_t mp3Task = nullptr;
+          +    volatile bool mp3Done = false;
+          +    uint32_t mp3Position = 0;
+          +
+               // Amps like the NS4150 need time to leave shutdown, longer when the enable is an I/O expander write.
+               // Without a variant's AUDIO_AMP_SETTLE_MS the short system tones are over before any audio gets out.
+               static void ampEnable(bool on)
+          diff --git a/src/L2Mp3.cpp b/src/L2Mp3.cpp
+          new file mode 100644
+          index 0000000..b0c8959
+          --- /dev/null
+          +++ b/src/L2Mp3.cpp
+          @@ -0,0 +1,8 @@
+          +// MP3 on/off switch shared between the screen UI and AudioThread
+          +volatile bool l2Mp3Wanted = false;
+          +
+          +extern "C" bool l2Mp3Toggle()
+          +{
+          +    l2Mp3Wanted = !l2Mp3Wanted;
+          +    return l2Mp3Wanted;
+          +}
+          diff --git a/src/L2Mp3Source.h b/src/L2Mp3Source.h
+          new file mode 100644
+          index 0000000..3f87131
+          --- /dev/null
+          +++ b/src/L2Mp3Source.h
+          @@ -0,0 +1,40 @@
+          +#pragma once
+          +#include <AudioFileSource.h>
+          +#include <stdio.h>
+          +
+          +// reads the SD card that the screen UI mounts at /sdcard
+          +class L2Mp3Source : public AudioFileSource
+          +{
+          +  public:
+          +    explicit L2Mp3Source(const char *path) { open(path); }
+          +    ~L2Mp3Source() override { close(); }
+          +    bool open(const char *path) override
+          +    {
+          +        file = fopen(path, "rb");
+          +        return file != nullptr;
+          +    }
+          +    uint32_t read(void *data, uint32_t len) override { return file ? fread(data, 1, len, file) : 0; }
+          +    bool seek(int32_t pos, int dir) override { return file && fseek(file, pos, dir) == 0; }
+          +    bool close() override
+          +    {
+          +        if (file)
+          +            fclose(file);
+          +        file = nullptr;
+          +        return true;
+          +    }
+          +    bool isOpen() override { return file != nullptr; }
+          +    uint32_t getSize() override
+          +    {
+          +        if (!file)
+          +            return 0;
+          +        const long here = ftell(file);
+          +        fseek(file, 0, SEEK_END);
+          +        const long size = ftell(file);
+          +        fseek(file, here, SEEK_SET);
+          +        return size;
+          +    }
+          +    uint32_t getPos() override { return file ? ftell(file) : 0; }
+          +
+          +  private:
+          +    FILE *file = nullptr;
+          +};
+          MP3_PATCH_END
+          git apply --whitespace=nowarn "$RUNNER_TEMP/mp3.patch"
+          git status --short
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          pip install platformio
+          pio run -e seeed_wio_tracker_L2-tft
+
+      - name: Save firmware files
+        uses: actions/upload-artifact@v4
+        with:
+          name: wio-l2-mp3
+          path: .pio/build/seeed_wio_tracker_L2-tft/*.bin
+          if-no-files-found: error
