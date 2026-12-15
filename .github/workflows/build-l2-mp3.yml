@@ -71,24 +71,25 @@ jobs:
            
                virtual void notifyRestoreMessages(int32_t percentage) {}
           diff --git a/include/graphics/common/ViewController.h b/include/graphics/common/ViewController.h
-          index 2203d9a..bf377a7 100644
+          index 2203d9a..8bcab2d 100644
           --- a/include/graphics/common/ViewController.h
           +++ b/include/graphics/common/ViewController.h
-          @@ -69,6 +69,9 @@ class ViewController
+          @@ -69,6 +69,10 @@ class ViewController
                virtual bool sendConfig(meshtastic_ModuleConfig_PaxcounterConfig &&paxCounter, uint32_t nodeId = 0);
            
                virtual bool sendConfig(const char ringtone[231], uint32_t nodeId = 0);
           +    void sendThreadedMessage(uint32_t to, uint8_t ch, uint8_t hopLimit, uint32_t msgTime, uint32_t requestId, bool usePkc,
           +                             const char *textmsg, uint32_t replyId, bool isReaction);
+          +    bool requestConfigBackup(bool restore);
           +    bool requestNodePosition(uint32_t to, uint8_t ch, uint8_t hopLimit);
                virtual void sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit, uint32_t msgTime, uint32_t requestId, bool usePkc,
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..30c6492 100644
+          index be3a290..7e33f16 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -533,6 +533,28 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +533,43 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -100,6 +101,21 @@ jobs:
           +    void openMessageMenu(size_t index);
           +    void openEmojiPicker(void);
           +    void openMusicPlayer(void);
+          +    void fullConfigBackup(bool restore);
+          +
+          +    // lock screen shown when the display wakes up
+          +    void showLockScreen(void);
+          +    void updateLockScreen(void);
+          +    static void ui_event_lockScreen(lv_event_t *e);
+          +    lv_obj_t *lockOverlay = nullptr;
+          +    lv_obj_t *lockClock = nullptr;
+          +    lv_obj_t *lockDate = nullptr;
+          +    lv_obj_t *lockMessages = nullptr;
+          +    lv_obj_t *lockBattery = nullptr;
+          +    lv_timer_t *lockTimer = nullptr;
+          +    uint32_t lockUnread = 0;
+          +    uint32_t lockBatteryLevel = 0;
+          +    std::string lockPreview;
           +    void sendReaction(size_t index, const char *emoji);
           +    void requestPositionOf(uint32_t nodeNum);
           +    void cancelReply(void);
@@ -117,8 +133,21 @@ jobs:
                static void ui_event_positionButton(lv_event_t *e);
            
                // animations
+          diff --git a/include/lv_conf.h b/include/lv_conf.h
+          index 71cbee1..ebbf95a 100644
+          --- a/include/lv_conf.h
+          +++ b/include/lv_conf.h
+          @@ -1097,7 +1097,7 @@
+           #define LV_FONT_MONTSERRAT_46 0
+           
+           /** Montserrat 48 */
+          -#define LV_FONT_MONTSERRAT_48 0
+          +#define LV_FONT_MONTSERRAT_48 1
+           
+           /** Montserrat 28 (compressed) */
+           #define LV_FONT_MONTSERRAT_28_COMPRESSED 0
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..b167033 100644
+          index e67738a..31cbce6 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -156,6 +156,21 @@ enum ScrollDirection {
@@ -143,12 +172,14 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +374,18 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +374,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
           +// MP3 player, provided by the firmware
           +extern "C" {
+          +void l2BackupClearResult();
+          +int l2BackupResult();
           +int l2Mp3Scan();
           +const char *l2Mp3Name(int index);
           +int l2Mp3Current();
@@ -162,15 +193,16 @@ jobs:
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1502,6 +1529,7 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1531,8 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
           +    createChatTools();
+          +    lv_dropdown_add_option(objects.settings_backup_restore_dropdown, "Full config (SD)", 1);
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -3830,6 +3858,287 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3861,383 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -335,6 +367,102 @@ jobs:
           +    }
           +}
           +
+          +void TFTView_320x240::fullConfigBackup(bool restore)
+          +{
+          +    l2BackupClearResult();
+          +    if (!controller->requestConfigBackup(restore)) {
+          +        showToast("Request failed");
+          +        return;
+          +    }
+          +    showToast(restore ? "Restoring config..." : "Saving config...");
+          +    lv_timer_t *timer = lv_timer_create(
+          +        [](lv_timer_t *t) {
+          +            const bool restoring = lv_timer_get_user_data(t) != nullptr;
+          +            const int result = l2BackupResult();
+          +            if (restoring && result >= 0)
+          +                return; // a successful restore reboots the device
+          +            THIS->showToast(result > 0   ? "Saved to /backup/config.bin"
+          +                            : restoring ? "Restore failed: check /backup/config.bin"
+          +                                        : "Backup failed: check SD card");
+          +        },
+          +        4000, restore ? this : nullptr);
+          +    lv_timer_set_repeat_count(timer, 1);
+          +}
+          +
+          +void TFTView_320x240::showLockScreen(void)
+          +{
+          +    if (lockOverlay)
+          +        return;
+          +    lockOverlay = lv_obj_create(lv_layer_top());
+          +    lv_obj_remove_style_all(lockOverlay);
+          +    lv_obj_set_size(lockOverlay, lv_pct(100), lv_pct(100));
+          +    lv_obj_set_style_bg_color(lockOverlay, lv_color_black(), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(lockOverlay, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_add_flag(lockOverlay, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_remove_flag(lockOverlay, LV_OBJ_FLAG_SCROLLABLE);
+          +    lv_obj_add_event_cb(lockOverlay, ui_event_lockScreen, LV_EVENT_DOUBLE_CLICKED, NULL);
+          +
+          +    auto text = [this](const lv_font_t *font, uint32_t color, lv_align_t align, int x, int y) {
+          +        lv_obj_t *label = lv_label_create(lockOverlay);
+          +        lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
+          +        lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
+          +        lv_obj_align(label, align, x, y);
+          +        return label;
+          +    };
+          +    lockBattery = text(&ui_font_montserrat_14, 0x909090, LV_ALIGN_TOP_RIGHT, -8, 6);
+          +    lockClock = text(&lv_font_montserrat_48, 0xffffff, LV_ALIGN_TOP_MID, 0, 34);
+          +    lockDate = text(&ui_font_montserrat_14, 0xa0a0a0, LV_ALIGN_TOP_MID, 0, 94);
+          +    lockMessages = text(&ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_MID, 0, 128);
+          +    lv_obj_set_size(lockMessages, 260, 46);
+          +    lv_label_set_long_mode(lockMessages, LV_LABEL_LONG_DOT);
+          +    lv_obj_set_style_bg_color(lockMessages, lv_color_hex(0x202428), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(lockMessages, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_set_style_radius(lockMessages, 8, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_all(lockMessages, 6, LV_PART_MAIN);
+          +    lv_label_set_text(text(&ui_font_montserrat_14, 0x808080, LV_ALIGN_BOTTOM_MID, 0, -14), "Double tap to unlock");
+          +
+          +    updateLockScreen();
+          +    lockTimer = lv_timer_create([](lv_timer_t *) { THIS->updateLockScreen(); }, 1000, NULL);
+          +}
+          +
+          +void TFTView_320x240::updateLockScreen(void)
+          +{
+          +    if (!lockOverlay)
+          +        return;
+          +    char clock[16] = "--:--";
+          +    char date[40] = "Waiting for time";
+          +    const time_t now = actTime;
+          +    if (VALID_TIME(now)) {
+          +        const tm *local = localtime(&now);
+          +        strftime(clock, sizeof(clock), db.config.display.use_12h_clock ? "%I:%M" : "%H:%M", local);
+          +        strftime(date, sizeof(date), "%A, %d %B", local);
+          +    }
+          +    lv_label_set_text(lockClock, clock);
+          +    lv_label_set_text(lockDate, date);
+          +    if (lockBatteryLevel > 100)
+          +        lv_label_set_text(lockBattery, "USB");
+          +    else if (lockBatteryLevel)
+          +        lv_label_set_text_fmt(lockBattery, "%d%%", (int)lockBatteryLevel);
+          +    else
+          +        lv_label_set_text(lockBattery, "");
+          +    if (lockUnread) {
+          +        lv_obj_remove_flag(lockMessages, LV_OBJ_FLAG_HIDDEN);
+          +        lv_label_set_text_fmt(lockMessages, "%d new message%s\n%s", (int)lockUnread, lockUnread > 1 ? "s" : "",
+          +                              lockPreview.c_str());
+          +    } else {
+          +        lv_obj_add_flag(lockMessages, LV_OBJ_FLAG_HIDDEN);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::ui_event_lockScreen(lv_event_t *e)
+          +{
+          +    lv_timer_delete(THIS->lockTimer);
+          +    THIS->lockTimer = nullptr;
+          +    lv_obj_delete_async(THIS->lockOverlay);
+          +    THIS->lockOverlay = nullptr;
+          +    THIS->lockUnread = 0;
+          +}
+          +
           +void TFTView_320x240::sendReaction(size_t index, const char *emoji)
           +{
           +    auto found = chatHistories.find(activeMsgContainer);
@@ -458,7 +586,21 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -6124,8 +6433,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -5781,7 +6189,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+                   }
+                   case eBackupRestore: {
+                       uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
+          -            if (lv_obj_has_state(objects.settings_backup_checkbox, LV_STATE_CHECKED)) {
+          +            if (option == 1) {
+          +                if (lv_obj_has_state(objects.settings_backup_checkbox, LV_STATE_CHECKED))
+          +                    THIS->fullConfigBackup(false);
+          +                else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED))
+          +                    THIS->fullConfigBackup(true);
+          +            } else if (lv_obj_has_state(objects.settings_backup_checkbox, LV_STATE_CHECKED)) {
+                           THIS->backup(option);
+                       } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
+                           THIS->restore(option);
+          @@ -6124,8 +6537,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -484,7 +626,7 @@ jobs:
            }
            
            /**
-          @@ -6165,7 +6490,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,7 +6594,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -498,7 +640,7 @@ jobs:
            
                lv_obj_t *textLabel = lv_label_create(hiddenPanel);
                lv_group_add_obj(defaultPanelGroup, textLabel);
-          @@ -6189,10 +6519,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +6623,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -512,7 +654,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +6574,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +6678,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -527,7 +669,55 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -7994,6 +8334,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -6614,6 +7058,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+           
+               if (nodeNum == ownNode &&
+                   ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
+          +        lockBatteryLevel = metrics.battery_level;
+                   char buf[16];
+                   if (metrics.battery_level <= 100)
+                       sprintf(buf, "%d%%", metrics.battery_level);
+          @@ -7283,6 +7728,8 @@ void TFTView_320x240::screenSaving(bool enabled)
+               if (enabled) {
+                   pendingFocusRestoreOnMainLoad = false;
+                   ILOG_DEBUG("showing blank screen");
+          +        if (!lockOverlay)
+          +            lockUnread = 0;
+                   // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
+                   // add blank_screen_button to the group and focus it once the screen starts loading
+                   setInputGroup(groups.mainButtons);
+          @@ -7291,14 +7738,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+                   screenLocked = true;
+                   screenUnlockRequest = false;
+               } else {
+          -#ifdef DISPLAY_POWER_BUTTON_ONLY
+          -        screenUnlockRequest = true;
+          -#endif
+          +        showLockScreen();
+                   if (db.uiConfig.screen_lock) {
+                       ILOG_DEBUG("showing lock screen");
+                       lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                   } else if (objects.main_screen) {
+                       ILOG_DEBUG("showing main screen");
+          +            screenUnlockRequest = true; // stay awake until the normal timeout
+                       lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+                       if (activeSettings != eNone) {
+                           lv_event_t e = {.code = LV_EVENT_CLICKED};
+          @@ -7948,6 +8394,13 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+               // place message into container
+               newMessage(from, container, ch, buf);
+           
+          +    if (!restore && (lockOverlay || screenLocked || displaydriver->isPowersaving())) {
+          +        const char *name = nodeShortName(from);
+          +        lockUnread++;
+          +        lockPreview = shorten(std::string(name ? name : "?") + ": " + msg);
+          +        updateLockScreen();
+          +    }
+          +
+               if (!restore) {
+                   // display msg popup if not already viewing the messages
+                   if (container != activeMsgContainer || activePanel != objects.messages_panel) {
+          @@ -7994,6 +8447,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -537,7 +727,7 @@ jobs:
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
           diff --git a/source/graphics/common/ViewController.cpp b/source/graphics/common/ViewController.cpp
-          index 98541c7..dca8c5e 100644
+          index 98541c7..db650f5 100644
           --- a/source/graphics/common/ViewController.cpp
           +++ b/source/graphics/common/ViewController.cpp
           @@ -511,9 +511,10 @@ void ViewController::sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit,
@@ -554,7 +744,7 @@ jobs:
                    ILOG_ERROR("Message log is shutting down; outgoing message rejected");
                    view->textMessageStatus(requestId, LogMessage::eFailed);
                    return;
-          @@ -525,6 +526,62 @@ void ViewController::sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit,
+          @@ -525,6 +526,75 @@ void ViewController::sendTextMessage(uint32_t to, uint8_t ch, uint8_t hopLimit,
                }
            }
            
@@ -598,6 +788,19 @@ jobs:
           +    }
           +}
           +
+          +bool ViewController::requestConfigBackup(bool restore)
+          +{
+          +    meshtastic_AdminMessage message{};
+          +    if (restore) {
+          +        message.which_payload_variant = meshtastic_AdminMessage_restore_preferences_tag;
+          +        message.restore_preferences = meshtastic_AdminMessage_BackupLocation_SD;
+          +    } else {
+          +        message.which_payload_variant = meshtastic_AdminMessage_backup_preferences_tag;
+          +        message.backup_preferences = meshtastic_AdminMessage_BackupLocation_SD;
+          +    }
+          +    return sendAdminMessage(std::move(message), myNodeNum);
+          +}
+          +
           +bool ViewController::requestNodePosition(uint32_t to, uint8_t ch, uint8_t hopLimit)
           +{
           +    meshtastic_Position position{};
@@ -617,7 +820,7 @@ jobs:
            bool ViewController::requestPosition(uint32_t to, uint8_t ch, uint32_t requestId)
            {
                ILOG_DEBUG("sending position request");
-          @@ -1002,9 +1059,15 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
+          @@ -1002,9 +1072,15 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
                        ILOG_WARN("ignoring message with invalid channel %d", (int)p.channel);
                        break;
                    }
@@ -635,7 +838,7 @@ jobs:
                        ILOG_ERROR("Message log is shutting down; incoming message not persisted");
                    break;
                }
-          @@ -1014,6 +1077,9 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
+          @@ -1014,6 +1090,9 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
                        // if "to" is our node then this is a reply to a requestPosition request
                        if (p.to == myNodeNum) {
                            view->handlePositionResponse(p.from, p.decoded.request_id, p.rx_rssi, p.rx_snr, p.hop_limit == p.hop_start);
@@ -1058,6 +1261,140 @@ jobs:
           +  private:
           +    FILE *file = nullptr;
           +};
+          diff --git a/src/mesh/NodeDB.cpp b/src/mesh/NodeDB.cpp
+          index 4c6a887..50f1376 100644
+          --- a/src/mesh/NodeDB.cpp
+          +++ b/src/mesh/NodeDB.cpp
+          @@ -12,6 +12,12 @@
+           #include "MeshService.h"
+           #include "MessageStore.h"
+           #include "NodeDB.h"
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +#include <memory>
+          +#include <stdio.h>
+          +#include <string>
+          +#include <sys/stat.h>
+          +#endif
+           #include "PacketHistory.h"
+           #include "PowerFSM.h"
+           #include "RadioInterface.h"
+          @@ -5105,12 +5111,65 @@ bool NodeDB::ensurePkiIdentity()
+           #endif
+           }
+           
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +// full configuration on the SD card, which the screen UI mounts at /sdcard
+          +static const char *sdBackupDir = "/sdcard/backup";
+          +static const char *sdBackupFile = "/sdcard/backup/config.bin";
+          +static volatile int sdBackupResult = 0; // 0 busy, 1 done, -1 failed
+          +
+          +extern "C" void l2BackupClearResult()
+          +{
+          +    sdBackupResult = 0;
+          +}
+          +extern "C" int l2BackupResult()
+          +{
+          +    return sdBackupResult;
+          +}
+          +
+          +static bool writeSdBackup(const meshtastic_BackupPreferences &backup)
+          +{
+          +    std::unique_ptr<uint8_t[]> buffer(new uint8_t[meshtastic_BackupPreferences_size]);
+          +    const size_t length =
+          +        pb_encode_to_bytes(buffer.get(), meshtastic_BackupPreferences_size, &meshtastic_BackupPreferences_msg, &backup);
+          +    mkdir(sdBackupDir, 0777);
+          +    // write a temporary file first so a failure keeps the previous backup
+          +    const std::string temporary = std::string(sdBackupFile) + ".tmp";
+          +    FILE *file = length ? fopen(temporary.c_str(), "wb") : nullptr;
+          +    if (!file)
+          +        return false;
+          +    bool ok = fwrite(buffer.get(), 1, length, file) == length;
+          +    ok = fclose(file) == 0 && ok;
+          +    if (ok) {
+          +        remove(sdBackupFile);
+          +        ok = rename(temporary.c_str(), sdBackupFile) == 0;
+          +    }
+          +    return ok;
+          +}
+          +
+          +static bool readSdBackup(meshtastic_BackupPreferences &backup)
+          +{
+          +    FILE *file = fopen(sdBackupFile, "rb");
+          +    if (!file)
+          +        return false;
+          +    std::unique_ptr<uint8_t[]> buffer(new uint8_t[meshtastic_BackupPreferences_size + 1]);
+          +    const size_t length = fread(buffer.get(), 1, meshtastic_BackupPreferences_size + 1, file);
+          +    fclose(file);
+          +    return length && length <= meshtastic_BackupPreferences_size &&
+          +           pb_decode_from_bytes(buffer.get(), length, &meshtastic_BackupPreferences_msg, &backup) && backup.has_config &&
+          +           backup.has_module_config && backup.has_channels && backup.has_owner;
+          +}
+          +#endif
+          +
+           bool NodeDB::backupPreferences(meshtastic_AdminMessage_BackupLocation location)
+           {
+               bool success = false;
+               lastBackupAttempt = millis();
+           #ifdef FSCom
+          -    if (location == meshtastic_AdminMessage_BackupLocation_FLASH) {
+          +    bool toSd = false;
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +    toSd = location == meshtastic_AdminMessage_BackupLocation_SD;
+          +#endif
+          +    if (location == meshtastic_AdminMessage_BackupLocation_FLASH || toSd) {
+                   meshtastic_BackupPreferences backup = meshtastic_BackupPreferences_init_zero;
+                   backup.version = DEVICESTATE_CUR_VER;
+                   backup.timestamp = getValidTime(RTCQuality::RTCQualityDevice, false);
+          @@ -5123,6 +5182,13 @@ bool NodeDB::backupPreferences(meshtastic_AdminMessage_BackupLocation location)
+                   backup.has_owner = true;
+                   backup.owner = owner;
+           
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +        if (toSd) {
+          +            success = writeSdBackup(backup);
+          +            sdBackupResult = success ? 1 : -1;
+          +            return success;
+          +        }
+          +#endif
+                   size_t backupSize;
+                   pb_get_encoded_size(&backupSize, meshtastic_BackupPreferences_fields, &backup);
+           
+          @@ -5147,9 +5213,13 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
+           {
+               bool success = false;
+           #ifdef FSCom
+          -    if (location == meshtastic_AdminMessage_BackupLocation_FLASH) {
+          +    bool fromSd = false;
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +    fromSd = location == meshtastic_AdminMessage_BackupLocation_SD;
+          +#endif
+          +    if (location == meshtastic_AdminMessage_BackupLocation_FLASH || fromSd) {
+                   spiLock->lock();
+          -        if (!FSCom.exists(backupFileName)) {
+          +        if (!fromSd && !FSCom.exists(backupFileName)) {
+                       spiLock->unlock();
+                       LOG_WARN("Can't restore, no backup file");
+                       return false;
+          @@ -5157,8 +5227,17 @@ bool NodeDB::restorePreferences(meshtastic_AdminMessage_BackupLocation location,
+                       spiLock->unlock();
+                   }
+                   meshtastic_BackupPreferences backup = meshtastic_BackupPreferences_init_zero;
+          -        success = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
+          -                            &meshtastic_BackupPreferences_msg, &backup);
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +        if (fromSd)
+          +            success = readSdBackup(backup);
+          +        else
+          +#endif
+          +            success = loadProto(backupFileName, meshtastic_BackupPreferences_size, sizeof(meshtastic_BackupPreferences),
+          +                                &meshtastic_BackupPreferences_msg, &backup);
+          +#ifdef SEEED_WIO_TRACKER_L2
+          +        if (fromSd && !success)
+          +            sdBackupResult = -1;
+          +#endif
+                   if (success) {
+                       if (restoreWhat & SEGMENT_CONFIG) {
+                           config = backup.config;
           MP3_PATCH_END
           git apply --whitespace=nowarn "$RUNNER_TEMP/mp3.patch"
           git status --short
