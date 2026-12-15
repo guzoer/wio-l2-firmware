@@ -85,10 +85,10 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..76976cc 100644
+          index be3a290..30c6492 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -533,6 +533,27 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +533,28 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -99,6 +99,7 @@ jobs:
           +    void createChatTools(void);
           +    void openMessageMenu(size_t index);
           +    void openEmojiPicker(void);
+          +    void openMusicPlayer(void);
           +    void sendReaction(size_t index, const char *emoji);
           +    void requestPositionOf(uint32_t nodeNum);
           +    void cancelReply(void);
@@ -117,7 +118,7 @@ jobs:
            
                // animations
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..3c9c1d4 100644
+          index e67738a..b167033 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -156,6 +156,21 @@ enum ScrollDirection {
@@ -142,16 +143,26 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +374,8 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +374,18 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
-          +extern "C" bool l2Mp3Toggle(); // provided by the firmware
+          +// MP3 player, provided by the firmware
+          +extern "C" {
+          +int l2Mp3Scan();
+          +const char *l2Mp3Name(int index);
+          +int l2Mp3Current();
+          +void l2Mp3Select(int index);
+          +void l2Mp3Step(int delta);
+          +void l2Mp3Toggle();
+          +bool l2Mp3IsPlaying();
+          +int l2Mp3Volume(int delta);
+          +}
           +
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1502,6 +1519,7 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1529,7 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
@@ -159,7 +170,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -3830,6 +3848,244 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3858,287 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -172,7 +183,7 @@ jobs:
           +    "\U0001F60E", "\U0001F914", "\U0001F62E", "\U0001F622", "\U0001F62D", "\U0001F621", "\U0001F634", "\U0001F605",
           +    "\U0001F44D", "\U0001F44E", "\U0001F44C", "\U0001F44B", "\U0001F64F", "\U0001F4AA", "❤",     "\U0001F525",
           +    "\U0001F389", "\U0001F4CD", "\U0001F697", "\U0001F3E0", "☀",     "\U0001F327", "⚠",     "❓"};
-          +enum PopupAction { actClose = 100, actReply, actPosition, actCancelReply, actMusic, actInsert = 200, actTapback = 300 };
+          +enum PopupAction { actClose = 100, actReply, actPosition, actCancelReply, actMusic, actInsert = 200, actTapback = 300, actPrev = 400, actPlay, actNext, actVolDown, actVolUp, actTrack = 500 };
           +
           +lv_obj_t *popupButton(lv_obj_t *parent, const char *text, int action, int width, lv_event_cb_t cb)
           +{
@@ -291,6 +302,39 @@ jobs:
           +    popupButton(box, "Close", actClose, 276, ui_event_popupAction);
           +}
           +
+          +void TFTView_320x240::openMusicPlayer(void)
+          +{
+          +    if (popup)
+          +        return;
+          +    const int count = l2Mp3Scan();
+          +    if (!count) {
+          +        showToast("No MP3 files in /music on SD card");
+          +        return;
+          +    }
+          +    lv_obj_t *box = popupBox(&popup, ui_event_popupAction);
+          +
+          +    lv_obj_t *title = lv_label_create(box);
+          +    lv_obj_set_width(title, 276);
+          +    lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+          +    lv_obj_set_height(title, 18);
+          +    lv_obj_set_style_text_font(title, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_label_set_text_fmt(title, "Vol %d  %s", l2Mp3Volume(0), l2Mp3Name(l2Mp3Current()));
+          +
+          +    popupButton(box, "Prev", actPrev, 89, ui_event_popupAction);
+          +    popupButton(box, l2Mp3IsPlaying() ? "Pause" : "Play", actPlay, 89, ui_event_popupAction);
+          +    popupButton(box, "Next", actNext, 89, ui_event_popupAction);
+          +    popupButton(box, "Vol -", actVolDown, 89, ui_event_popupAction);
+          +    popupButton(box, "Vol +", actVolUp, 89, ui_event_popupAction);
+          +    popupButton(box, "Close", actClose, 89, ui_event_popupAction);
+          +
+          +    for (int i = 0; i < count; i++) {
+          +        lv_obj_t *button = popupButton(box, l2Mp3Name(i), actTrack + i, 276, ui_event_popupAction);
+          +        lv_obj_t *label = lv_obj_get_child(button, 0);
+          +        lv_obj_set_size(label, 264, 18);
+          +        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+          +    }
+          +}
+          +
           +void TFTView_320x240::sendReaction(size_t index, const char *emoji)
           +{
           +    auto found = chatHistories.find(activeMsgContainer);
@@ -362,17 +406,27 @@ jobs:
           +    // the two buttons beside the input field
           +    if (!THIS->popup) {
           +        if (action == actMusic) {
-          +            FILE *file = fopen("/sdcard/music/test.mp3", "rb");
-          +            if (!file) {
-          +                THIS->showToast("No /music/test.mp3 on SD card");
-          +                return;
-          +            }
-          +            fclose(file);
-          +            THIS->showToast(l2Mp3Toggle() ? "Music on" : "Music off");
+          +            THIS->openMusicPlayer();
           +        } else if (action == actPosition)
           +            THIS->requestPositionOf(channelOrNode);
           +        else
           +            THIS->openEmojiPicker();
+          +        return;
+          +    }
+          +
+          +    if (action >= actPrev) {
+          +        if (action >= actTrack)
+          +            l2Mp3Select(action - actTrack);
+          +        else if (action == actPrev || action == actNext)
+          +            l2Mp3Step(action == actNext ? 1 : -1);
+          +        else if (action == actPlay)
+          +            l2Mp3Toggle();
+          +        else
+          +            l2Mp3Volume(action == actVolUp ? 1 : -1);
+          +        // draw the player again to show the new state
+          +        lv_obj_delete_async(THIS->popup);
+          +        THIS->popup = nullptr;
+          +        THIS->openMusicPlayer();
           +        return;
           +    }
           +
@@ -404,7 +458,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -6124,8 +6380,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +6433,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -430,7 +484,7 @@ jobs:
            }
            
            /**
-          @@ -6165,7 +6437,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,7 +6490,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -444,7 +498,7 @@ jobs:
            
                lv_obj_t *textLabel = lv_label_create(hiddenPanel);
                lv_group_add_obj(defaultPanelGroup, textLabel);
-          @@ -6189,10 +6466,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +6519,12 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -458,7 +512,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +6521,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +6574,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -473,7 +527,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -7994,6 +8281,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +8334,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -603,25 +657,24 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/mp3.patch" <<'MP3_PATCH_END'
           diff --git a/src/AudioThread.h b/src/AudioThread.h
-          index 6ae2b50..94dc640 100644
+          index 6ae2b50..1386cd3 100644
           --- a/src/AudioThread.h
           +++ b/src/AudioThread.h
-          @@ -15,6 +15,14 @@
+          @@ -15,6 +15,13 @@
            #include <AudioOutputI2S.h>
            #include <ESP8266SAM.h>
            
+          +#include "L2Mp3.h"
           +#include "L2Mp3Decoder.h"
           +#include "L2Mp3Source.h"
           +#include <freertos/FreeRTOS.h>
           +#include <freertos/semphr.h>
           +#include <freertos/task.h>
           +
-          +extern volatile bool l2Mp3Wanted;
-          +
            // A board with an I2S amplifier opts in by defining AUDIO_AMP_ENABLE(on) in its variant.h to power the
            // amp on/off around playback (e.g. an enable pin on an I/O expander). The includes below expose the
            // expander instances (io / mcpIoExpander) those macros typically reference.
-          @@ -40,6 +48,7 @@ class AudioThread : public concurrency::OSThread
+          @@ -40,6 +47,7 @@ class AudioThread : public concurrency::OSThread
            
                void beginRttl(const void *data, uint32_t len)
                {
@@ -629,7 +682,7 @@ jobs:
                    ampEnable(true);
                    setCPUFast(true);
                    rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
-          @@ -69,12 +78,15 @@ class AudioThread : public concurrency::OSThread
+          @@ -69,12 +77,15 @@ class AudioThread : public concurrency::OSThread
            
                    rtttlFile = nullptr;
            
@@ -647,30 +700,39 @@ jobs:
                    if (i2sRtttl != nullptr) {
                        i2sRtttl->stop();
                        i2sRtttl = nullptr;
-          @@ -95,6 +107,22 @@ class AudioThread : public concurrency::OSThread
+          @@ -95,6 +106,31 @@ class AudioThread : public concurrency::OSThread
                {
                    canSleep = true; // Assume we should not keep the board awake
            
           +        // codec and amplifier are only touched from this thread, the decoder task only feeds samples
           +        const bool ringing = i2sRtttl != nullptr && i2sRtttl->isRunning();
-          +        if (mp3 && (!l2Mp3Wanted || mp3Done)) {
-          +            if (mp3Done)
-          +                l2Mp3Wanted = false;
+          +        const bool changed = l2Mp3TakeChanged();
+          +        const bool finished = mp3 && mp3Done;
+          +        if (mp3 && (!l2Mp3Wanted() || changed || finished)) {
           +            pauseMp3();
-          +            ampEnable(false);
-          +            setCPUFast(false);
+          +            if (!l2Mp3Wanted()) {
+          +                ampEnable(false);
+          +                setCPUFast(false);
+          +            }
           +        }
-          +        if (!l2Mp3Wanted)
+          +        if (finished) {
+          +            l2Mp3Next(); // continue with the next track of the list
+          +            l2Mp3TakeChanged();
           +            mp3Position = 0;
-          +        else if (!mp3 && !ringing)
+          +        }
+          +        if (changed)
+          +            mp3Position = 0;
+          +        if (l2Mp3Wanted() && !mp3 && !ringing)
           +            startMp3();
+          +        if (mp3)
+          +            audioOut->SetGain(l2Mp3Gain());
           +        if (mp3)
           +            canSleep = false;
           +
                    // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
                    //     i2sRtttl->loop();
                    // }
-          @@ -102,6 +130,69 @@ class AudioThread : public concurrency::OSThread
+          @@ -102,6 +138,71 @@ class AudioThread : public concurrency::OSThread
                }
            
              private:
@@ -680,9 +742,9 @@ jobs:
           +            mp3Lock = xSemaphoreCreateMutex();
           +        if (!mp3Task)
           +            xTaskCreatePinnedToCore(decodeTask, "mp3", 8192, this, 2, &mp3Task, 1);
-          +        std::unique_ptr<L2Mp3Source> source(new L2Mp3Source("/sdcard/music/test.mp3"));
+          +        std::unique_ptr<L2Mp3Source> source(new L2Mp3Source(l2Mp3Path().c_str()));
           +        if (!source->isOpen()) {
-          +            l2Mp3Wanted = false;
+          +            l2Mp3Stop();
           +            return;
           +        }
           +        source->seek(mp3Position, SEEK_SET);
@@ -690,11 +752,12 @@ jobs:
           +        ampEnable(true);
           +        std::unique_ptr<L2Mp3Decoder> decoder(new L2Mp3Decoder());
           +        if (!decoder->begin(source.get(), audioOut.get())) {
-          +            l2Mp3Wanted = false;
+          +            l2Mp3Stop();
           +            ampEnable(false);
           +            setCPUFast(false);
           +            return;
           +        }
+          +        audioOut->SetGain(l2Mp3Gain());
           +        playLeadIn();
           +        xSemaphoreTake(mp3Lock, portMAX_DELAY);
           +        mp3File = std::move(source);
@@ -715,6 +778,7 @@ jobs:
           +        mp3File = nullptr;
           +        mp3Done = false;
           +        xSemaphoreGive(mp3Lock);
+          +        audioOut->SetGain(AUDIO_OUTPUT_GAIN); // notification sounds keep their own level
           +    }
           +
           +    static void decodeTask(void *arg)
@@ -742,18 +806,157 @@ jobs:
                static void ampEnable(bool on)
           diff --git a/src/L2Mp3.cpp b/src/L2Mp3.cpp
           new file mode 100644
-          index 0000000..b0c8959
+          index 0000000..67eb590
           --- /dev/null
           +++ b/src/L2Mp3.cpp
-          @@ -0,0 +1,8 @@
-          +// MP3 on/off switch shared between the screen UI and AudioThread
-          +volatile bool l2Mp3Wanted = false;
+          @@ -0,0 +1,131 @@
+          +// Playlist and controls of the MP3 player, shared between the screen UI and AudioThread
+          +#include "L2Mp3.h"
+          +#include <algorithm>
+          +#include <dirent.h>
+          +#include <mutex>
+          +#include <string.h>
+          +#include <strings.h>
+          +#include <vector>
           +
-          +extern "C" bool l2Mp3Toggle()
+          +namespace
           +{
-          +    l2Mp3Wanted = !l2Mp3Wanted;
-          +    return l2Mp3Wanted;
+          +constexpr const char *MUSIC_DIR = "/sdcard/music";
+          +constexpr size_t MAX_TRACKS = 40;
+          +std::mutex lock;
+          +std::vector<std::string> tracks;
+          +int current = 0;
+          +bool wanted = false;
+          +bool changed = false;
+          +volatile int volume = 5; // 1..10
+          +
+          +void step(int delta) // caller holds the lock
+          +{
+          +    if (tracks.empty())
+          +        return;
+          +    const int count = tracks.size();
+          +    current = (current + delta + count) % count;
+          +    changed = true;
           +}
+          +} // namespace
+          +
+          +extern "C" int l2Mp3Scan()
+          +{
+          +    std::vector<std::string> found;
+          +    if (DIR *dir = opendir(MUSIC_DIR)) {
+          +        while (const dirent *entry = readdir(dir)) {
+          +            const char *name = entry->d_name;
+          +            const size_t length = strlen(name);
+          +            if (name[0] != '.' && length > 4 && strcasecmp(name + length - 4, ".mp3") == 0 && found.size() < MAX_TRACKS)
+          +                found.emplace_back(name);
+          +        }
+          +        closedir(dir);
+          +    }
+          +    std::sort(found.begin(), found.end());
+          +
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    const std::string playing = current < (int)tracks.size() ? tracks[current] : std::string();
+          +    tracks.swap(found);
+          +    const auto position = std::find(tracks.begin(), tracks.end(), playing);
+          +    current = position == tracks.end() ? 0 : position - tracks.begin();
+          +    if (tracks.empty())
+          +        wanted = false;
+          +    return tracks.size();
+          +}
+          +
+          +// only the UI calls these two, and the list only changes in l2Mp3Scan()
+          +extern "C" const char *l2Mp3Name(int index)
+          +{
+          +    return index >= 0 && index < (int)tracks.size() ? tracks[index].c_str() : "";
+          +}
+          +extern "C" int l2Mp3Current()
+          +{
+          +    return current;
+          +}
+          +
+          +extern "C" void l2Mp3Select(int index)
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    if (index < 0 || index >= (int)tracks.size())
+          +        return;
+          +    current = index;
+          +    changed = true;
+          +    wanted = true;
+          +}
+          +
+          +extern "C" void l2Mp3Step(int delta)
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    step(delta);
+          +}
+          +
+          +extern "C" void l2Mp3Toggle()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    wanted = !wanted && !tracks.empty();
+          +}
+          +
+          +extern "C" bool l2Mp3IsPlaying()
+          +{
+          +    return wanted;
+          +}
+          +
+          +extern "C" int l2Mp3Volume(int delta)
+          +{
+          +    volume = std::max(1, std::min(10, volume + delta));
+          +    return volume;
+          +}
+          +
+          +bool l2Mp3Wanted()
+          +{
+          +    return wanted;
+          +}
+          +
+          +bool l2Mp3TakeChanged()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    const bool result = changed;
+          +    changed = false;
+          +    return result;
+          +}
+          +
+          +std::string l2Mp3Path()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    return current < (int)tracks.size() ? std::string(MUSIC_DIR) + "/" + tracks[current] : std::string();
+          +}
+          +
+          +void l2Mp3Next()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    step(1);
+          +}
+          +
+          +void l2Mp3Stop()
+          +{
+          +    wanted = false;
+          +}
+          +
+          +float l2Mp3Gain()
+          +{
+          +    return volume * 0.032f; // level 5 is a little quieter than the notification sound
+          +}
+          diff --git a/src/L2Mp3.h b/src/L2Mp3.h
+          new file mode 100644
+          index 0000000..6d96634
+          --- /dev/null
+          +++ b/src/L2Mp3.h
+          @@ -0,0 +1,10 @@
+          +#pragma once
+          +#include <string>
+          +
+          +// used by AudioThread
+          +bool l2Mp3Wanted();
+          +bool l2Mp3TakeChanged();
+          +std::string l2Mp3Path();
+          +void l2Mp3Next();
+          +void l2Mp3Stop();
+          +float l2Mp3Gain();
           diff --git a/src/L2Mp3Decoder.cpp b/src/L2Mp3Decoder.cpp
           new file mode 100644
           index 0000000..eaaadba
