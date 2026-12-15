@@ -603,16 +603,14 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/mp3.patch" <<'MP3_PATCH_END'
           diff --git a/src/AudioThread.h b/src/AudioThread.h
-          index 6ae2b50..d7ec231 100644
+          index 6ae2b50..94dc640 100644
           --- a/src/AudioThread.h
           +++ b/src/AudioThread.h
-          @@ -13,8 +13,16 @@
-           #include <AudioFileSourcePROGMEM.h>
-           #include <AudioGeneratorRTTTL.h>
+          @@ -15,6 +15,14 @@
            #include <AudioOutputI2S.h>
-          +#include <AudioGeneratorMP3.h>
            #include <ESP8266SAM.h>
            
+          +#include "L2Mp3Decoder.h"
           +#include "L2Mp3Source.h"
           +#include <freertos/FreeRTOS.h>
           +#include <freertos/semphr.h>
@@ -690,7 +688,7 @@ jobs:
           +        source->seek(mp3Position, SEEK_SET);
           +        setCPUFast(true);
           +        ampEnable(true);
-          +        std::unique_ptr<AudioGeneratorMP3> decoder(new AudioGeneratorMP3());
+          +        std::unique_ptr<L2Mp3Decoder> decoder(new L2Mp3Decoder());
           +        if (!decoder->begin(source.get(), audioOut.get())) {
           +            l2Mp3Wanted = false;
           +            ampEnable(false);
@@ -732,7 +730,7 @@ jobs:
           +        }
           +    }
           +
-          +    std::unique_ptr<AudioGeneratorMP3> mp3;
+          +    std::unique_ptr<L2Mp3Decoder> mp3;
           +    std::unique_ptr<L2Mp3Source> mp3File;
           +    SemaphoreHandle_t mp3Lock = nullptr;
           +    TaskHandle_t mp3Task = nullptr;
@@ -756,6 +754,61 @@ jobs:
           +    l2Mp3Wanted = !l2Mp3Wanted;
           +    return l2Mp3Wanted;
           +}
+          diff --git a/src/L2Mp3Decoder.cpp b/src/L2Mp3Decoder.cpp
+          new file mode 100644
+          index 0000000..eaaadba
+          --- /dev/null
+          +++ b/src/L2Mp3Decoder.cpp
+          @@ -0,0 +1,23 @@
+          +#include "configuration.h"
+          +#ifdef HAS_I2S
+          +#include "L2Mp3Decoder.h"
+          +#include <AudioGeneratorMP3.h>
+          +
+          +L2Mp3Decoder::L2Mp3Decoder() : generator(new AudioGeneratorMP3()) {}
+          +L2Mp3Decoder::~L2Mp3Decoder()
+          +{
+          +    delete generator;
+          +}
+          +bool L2Mp3Decoder::begin(AudioFileSource *source, AudioOutput *output)
+          +{
+          +    return generator->begin(source, output);
+          +}
+          +bool L2Mp3Decoder::loop()
+          +{
+          +    return generator->loop();
+          +}
+          +void L2Mp3Decoder::stop()
+          +{
+          +    generator->stop();
+          +}
+          +#endif
+          diff --git a/src/L2Mp3Decoder.h b/src/L2Mp3Decoder.h
+          new file mode 100644
+          index 0000000..4b64f7a
+          --- /dev/null
+          +++ b/src/L2Mp3Decoder.h
+          @@ -0,0 +1,20 @@
+          +#pragma once
+          +
+          +class AudioFileSource;
+          +class AudioOutput;
+          +class AudioGeneratorMP3;
+          +
+          +// Keeps the MP3 library headers out of AudioThread.h: they define macros such as VERSION
+          +// that break other parts of the firmware.
+          +class L2Mp3Decoder
+          +{
+          +  public:
+          +    L2Mp3Decoder();
+          +    ~L2Mp3Decoder();
+          +    bool begin(AudioFileSource *source, AudioOutput *output);
+          +    bool loop();
+          +    void stop();
+          +
+          +  private:
+          +    AudioGeneratorMP3 *generator;
+          +};
           diff --git a/src/L2Mp3Source.h b/src/L2Mp3Source.h
           new file mode 100644
           index 0000000..3f87131
