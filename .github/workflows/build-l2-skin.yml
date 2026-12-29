@@ -99,7 +99,7 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..736a0df 100644
+          index be3a290..37c23a0 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
           @@ -1,4 +1,5 @@
@@ -116,7 +116,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +535,68 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +535,83 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -150,6 +150,21 @@ jobs:
           +    std::map<uint32_t, uint16_t> savedUnread; // copy of what is in the file
           +    bool unreadLoaded = false;
           +    void syncUnread(void);
+          +
+          +    // quick panel, opened by tapping the top bar
+          +    void createQuickPanel(void);
+          +    void updateQuickPanel(void);
+          +    void quickAction(int tile, bool longPress);
+          +    static void ui_event_quickTile(lv_event_t *e);
+          +    static constexpr int c_quickTiles = 5;
+          +    lv_obj_t *quickPanel = nullptr;
+          +    lv_obj_t *quickClock = nullptr;
+          +    lv_obj_t *quickInfo = nullptr;
+          +    lv_obj_t *quickTile[c_quickTiles]{};
+          +    lv_obj_t *quickTileValue[c_quickTiles]{};
+          +    lv_obj_t *quickSlider[2]{};
+          +    lv_obj_t *quickSliderValue[2]{};
+          +    int savedVolume = 0;
           +    lv_obj_t *musicPanel = nullptr;
           +    lv_obj_t *musicTitle = nullptr;
           +    lv_obj_t *musicList = nullptr;
@@ -217,10 +232,21 @@ jobs:
            /** FreeType */
            #define LV_USE_FREETYPE 0
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..bc3b3eb 100644
+          index e67738a..50ec7a6 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
-          @@ -156,6 +156,116 @@ enum ScrollDirection {
+          @@ -95,6 +95,10 @@ static void normalizeShortName4(char out[5], const char *text)
+                   out[i] = text[i];
+           }
+           
+          +#if defined(ARCH_ESP32)
+          +#include <WiFi.h>
+          +#endif
+          +
+           #if defined(ARCH_PORTDUINO)
+           #include "PortduinoFS.h"
+           fs::FS &fileSystem = PortduinoFS;
+          @@ -156,6 +160,116 @@ enum ScrollDirection {
            
            extern const char *firmware_version;
            
@@ -337,7 +363,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +469,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +473,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
@@ -358,7 +384,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1208,6 +1332,7 @@ void TFTView_320x240::apply_hotfix(void)
+          @@ -1208,6 +1336,7 @@ void TFTView_320x240::apply_hotfix(void)
                    }
                }
            
@@ -366,7 +392,7 @@ jobs:
                NavigationPanelLayout::configure(objects.button_panel,
                                                 {objects.home_button, objects.nodes_button, objects.groups_button, objects.messages_button,
                                                  objects.map_button, objects.settings_button},
-          @@ -1502,6 +1627,11 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1631,11 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
@@ -378,7 +404,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -2839,35 +2969,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
+          @@ -2839,35 +2973,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
                    lv_obj_t *kb = lv_event_get_target_obj(e);
                    uint32_t btn_id = lv_keyboard_get_selected_button(kb);
            
@@ -416,7 +442,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3939,733 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3943,983 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -498,6 +524,20 @@ jobs:
           +    return false;
           +}
           +
+          +static std::string wifiCardText(bool enabled)
+          +{
+          +    if (!enabled)
+          +        return "Off";
+          +#if defined(ARCH_ESP32)
+          +    // the connected network, which need not be the one entered last
+          +    if (WiFi.status() == WL_CONNECTED)
+          +        return WiFi.SSID().c_str();
+          +    return "Connecting...";
+          +#else
+          +    return "On";
+          +#endif
+          +}
+          +
           +void TFTView_320x240::createChatTools(void)
           +{
           +    lv_obj_t *parent = lv_obj_get_parent(objects.message_input_area);
@@ -543,6 +583,8 @@ jobs:
           +            if (THIS->screenLocked || THIS->displaydriver->isPowersaving())
           +                return;
           +            THIS->updateChatLayout();
+          +            if (THIS->quickPanel && ticks % 20 == 0)
+          +                THIS->updateQuickPanel();
           +            if (THIS->homeCards && ++ticks % 20 == 0) {
           +                THIS->updatePages();
           +                THIS->syncUnread();
@@ -741,6 +783,8 @@ jobs:
           +        if (actions[i] == actPlay)
           +            musicPlayLabel = label;
           +    }
+          +
+          +    createQuickPanel();
           +}
           +
           +void TFTView_320x240::openMusicPlayer(void)
@@ -832,7 +876,7 @@ jobs:
           +        lv_label_set_text(cardValue[3], radio.c_str());
           +        lv_label_set_text(cardValue[4], l2Mp3IsPlaying() ? "Playing" : "Stopped");
           +        lv_label_set_text(cardValue[5], "Classic menu");
-          +        lv_label_set_text(cardValue[6], db.config.network.wifi_enabled ? "On, hold: off" : "Off, hold: on");
+          +        lv_label_set_text(cardValue[6], wifiCardText(db.config.network.wifi_enabled).c_str());
           +    } else {
           +        // show the cards again the next time Home is opened
           +        lv_obj_remove_flag(homeCards, LV_OBJ_FLAG_HIDDEN);
@@ -999,6 +1043,222 @@ jobs:
           +    }
           +}
           +
+          +void TFTView_320x240::createQuickPanel(void)
+          +{
+          +    auto box = [](lv_obj_t *parent, uint32_t color, int x, int y, int w, int h) {
+          +        lv_obj_t *obj = lv_obj_create(parent);
+          +        lv_obj_remove_style_all(obj);
+          +        lv_obj_set_pos(obj, x, y);
+          +        lv_obj_set_size(obj, w, h);
+          +        lv_obj_set_style_bg_color(obj, lv_color_hex(color), LV_PART_MAIN);
+          +        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+          +        lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
+          +        lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+          +        return obj;
+          +    };
+          +    auto text = [](lv_obj_t *parent, const lv_font_t *font, uint32_t color, const char *value, lv_align_t align, int x, int y) {
+          +        lv_obj_t *label = lv_label_create(parent);
+          +        lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
+          +        lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
+          +        lv_label_set_text(label, value);
+          +        lv_obj_align(label, align, x, y);
+          +        return label;
+          +    };
+          +    auto close = [](lv_event_t *) { lv_obj_add_flag(THIS->quickPanel, LV_OBJ_FLAG_HIDDEN); };
+          +
+          +    quickPanel = box(objects.main_screen, 0x000000, 0, 0, 320, 240);
+          +    lv_obj_set_style_radius(quickPanel, 0, LV_PART_MAIN);
+          +    lv_obj_add_flag(quickPanel, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    text(quickPanel, &ui_font_montserrat_14, 0xffffff, "Quick panel", LV_ALIGN_TOP_LEFT, 10, 8);
+          +    quickClock = text(quickPanel, &ui_font_montserrat_14, 0xffffff, "", LV_ALIGN_TOP_RIGHT, -10, 8);
+          +
+          +    const char *const symbols[] = {LV_SYMBOL_VOLUME_MAX, LV_SYMBOL_BELL, LV_SYMBOL_WIFI, LV_SYMBOL_GPS, LV_SYMBOL_POWER};
+          +    const char *const names[] = {"Sound", "Buzzer", "WiFi", "GPS", "Power"};
+          +    for (int i = 0; i < c_quickTiles; i++) {
+          +        quickTile[i] = box(quickPanel, 0x24292f, 8 + i * 62, 34, 56, 62);
+          +        lv_obj_add_flag(quickTile[i], LV_OBJ_FLAG_CLICKABLE);
+          +        void *id = reinterpret_cast<void *>(static_cast<uintptr_t>(i));
+          +        lv_obj_add_event_cb(quickTile[i], ui_event_quickTile, LV_EVENT_SHORT_CLICKED, id);
+          +        lv_obj_add_event_cb(quickTile[i], ui_event_quickTile, LV_EVENT_LONG_PRESSED, id);
+          +        text(quickTile[i], &lv_font_montserrat_16, 0xffffff, symbols[i], LV_ALIGN_TOP_MID, 0, 6);
+          +        text(quickTile[i], &ui_font_montserrat_14, 0xffffff, names[i], LV_ALIGN_TOP_MID, 0, 25);
+          +        quickTileValue[i] = text(quickTile[i], &ui_font_montserrat_14, 0x8b949e, "", LV_ALIGN_TOP_MID, 0, 42);
+          +    }
+          +
+          +    for (int i = 0; i < 2; i++) {
+          +        lv_obj_t *row = box(quickPanel, 0x24292f, 8, 102 + i * 45, 304, 40);
+          +        text(row, &lv_font_montserrat_16, 0xb8c0c8, i ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_EYE_OPEN, LV_ALIGN_LEFT_MID, 10, 0);
+          +        lv_obj_t *slider = lv_slider_create(row);
+          +        lv_obj_set_size(slider, 190, 6);
+          +        lv_obj_align(slider, LV_ALIGN_LEFT_MID, 50, 0);
+          +        lv_obj_set_ext_click_area(slider, 16);
+          +        lv_slider_set_range(slider, i ? 1 : 10, i ? 10 : 100);
+          +        lv_obj_set_style_bg_color(slider, lv_color_hex(0x3a414a), LV_PART_MAIN);
+          +        lv_obj_set_style_bg_color(slider, lv_color_hex(0x67ea94), LV_PART_INDICATOR);
+          +        lv_obj_set_style_bg_color(slider, lv_color_white(), LV_PART_KNOB);
+          +        lv_obj_set_style_pad_all(slider, 8, LV_PART_KNOB);
+          +        quickSlider[i] = slider;
+          +        quickSliderValue[i] = text(row, &ui_font_montserrat_14, 0xffffff, "", LV_ALIGN_RIGHT_MID, -10, 0);
+          +    }
+          +    // brightness follows the finger and is stored when released
+          +    lv_obj_add_event_cb(
+          +        quickSlider[0],
+          +        [](lv_event_t *) {
+          +            const int percent = lv_slider_get_value(THIS->quickSlider[0]);
+          +            THIS->setBrightness(percent * 255 / 100);
+          +            lv_label_set_text_fmt(THIS->quickSliderValue[0], "%d%%", percent);
+          +        },
+          +        LV_EVENT_VALUE_CHANGED, NULL);
+          +    lv_obj_add_event_cb(
+          +        quickSlider[0],
+          +        [](lv_event_t *) {
+          +            THIS->db.uiConfig.screen_brightness = lv_slider_get_value(THIS->quickSlider[0]) * 255 / 100;
+          +            THIS->controller->storeUIConfig(THIS->db.uiConfig);
+          +        },
+          +        LV_EVENT_RELEASED, NULL);
+          +    // one level for music, notifications and beeps
+          +    lv_obj_add_event_cb(
+          +        quickSlider[1],
+          +        [](lv_event_t *) {
+          +            const int level = lv_slider_get_value(THIS->quickSlider[1]);
+          +            l2Mp3Volume(level - l2Mp3Volume(0));
+          +            lv_label_set_text_fmt(THIS->quickSliderValue[1], "%d", level);
+          +        },
+          +        LV_EVENT_VALUE_CHANGED, NULL);
+          +
+          +    quickInfo = text(quickPanel, &ui_font_montserrat_14, 0x8b949e, "", LV_ALIGN_TOP_LEFT, 12, 192);
+          +    lv_obj_t *up = box(quickPanel, 0x24292f, 100, 212, 120, 24);
+          +    lv_obj_add_flag(up, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_set_ext_click_area(up, 4);
+          +    lv_obj_add_event_cb(up, close, LV_EVENT_CLICKED, NULL);
+          +    text(up, &lv_font_montserrat_16, 0xb8c0c8, LV_SYMBOL_UP, LV_ALIGN_CENTER, 0, 0);
+          +
+          +    // every top bar opens the panel
+          +    for (lv_obj_t *bar :
+          +         {objects.top_panel, objects.top_nodes_panel, objects.top_groups_panel, objects.top_group_chat_panel,
+          +          objects.top_messages_panel, objects.top_chats_panel, objects.top_map_panel, objects.top_settings_panel}) {
+          +        if (!bar)
+          +            continue;
+          +        lv_obj_add_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_obj_add_event_cb(
+          +            bar,
+          +            [](lv_event_t *e) {
+          +                if (lv_event_get_target(e) != lv_event_get_current_target(e) || THIS->screenLocked)
+          +                    return;
+          +                lv_obj_remove_flag(THIS->quickPanel, LV_OBJ_FLAG_HIDDEN);
+          +                lv_obj_move_foreground(THIS->quickPanel);
+          +                THIS->updateQuickPanel();
+          +            },
+          +            LV_EVENT_CLICKED, NULL);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::updateQuickPanel(void)
+          +{
+          +    if (!quickPanel || lv_obj_has_flag(quickPanel, LV_OBJ_FLAG_HIDDEN))
+          +        return;
+          +
+          +    char clock[16] = "--:--";
+          +    const time_t now = actTime;
+          +    if (VALID_TIME(now))
+          +        strftime(clock, sizeof(clock), db.config.display.use_12h_clock ? "%I:%M" : "%H:%M", localtime(&now));
+          +    lv_label_set_text(quickClock, clock);
+          +
+          +    const auto buzzer = db.config.device.buzzer_mode;
+          +    const bool on[c_quickTiles] = {db.uiConfig.alert_enabled,
+          +                                   buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_ALL_ENABLED ||
+          +                                       buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_SYSTEM_ONLY,
+          +                                   db.config.network.wifi_enabled,
+          +                                   db.config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED, false};
+          +    for (int i = 0; i < c_quickTiles; i++) {
+          +        lv_label_set_text(quickTileValue[i], i == 4 ? "Menu" : on[i] ? "On" : "Off");
+          +        lv_obj_set_style_bg_color(quickTile[i], lv_color_hex(on[i] ? 0x173d2a : 0x24292f), LV_PART_MAIN);
+          +        lv_obj_set_style_text_color(quickTileValue[i], lv_color_hex(on[i] ? 0x67ea94 : 0x8b949e), LV_PART_MAIN);
+          +        lv_obj_set_style_text_color(lv_obj_get_child(quickTile[i], 0), lv_color_hex(on[i] ? 0x67ea94 : 0x8b949e), LV_PART_MAIN);
+          +    }
+          +
+          +    if (!lv_slider_is_dragged(quickSlider[0])) {
+          +        const int percent = (db.uiConfig.screen_brightness * 100 + 127) / 255;
+          +        lv_slider_set_value(quickSlider[0], percent, LV_ANIM_OFF);
+          +        lv_label_set_text_fmt(quickSliderValue[0], "%d%%", percent);
+          +    }
+          +    if (!lv_slider_is_dragged(quickSlider[1])) {
+          +        lv_slider_set_value(quickSlider[1], l2Mp3Volume(0), LV_ANIM_OFF);
+          +        lv_label_set_text_fmt(quickSliderValue[1], "%d", l2Mp3Volume(0));
+          +    }
+          +
+          +    int unread = 0;
+          +    for (const auto &chat : unreadByChat)
+          +        unread += chat.second;
+          +    lv_label_set_text_fmt(quickInfo, "%d nodes online  -  %d new messages", (int)nodesOnline, unread);
+          +}
+          +
+          +void TFTView_320x240::ui_event_quickTile(lv_event_t *e)
+          +{
+          +    static bool longPressed = false; // a long press is followed by a short click on some input devices
+          +    const int tile = (uintptr_t)lv_event_get_user_data(e);
+          +    const bool longPress = lv_event_get_code(e) == LV_EVENT_LONG_PRESSED;
+          +    if (!longPress && longPressed) {
+          +        longPressed = false;
+          +        return;
+          +    }
+          +    longPressed = false;
+          +    THIS->quickAction(tile, longPress);
+          +}
+          +
+          +void TFTView_320x240::quickAction(int tile, bool longPress)
+          +{
+          +    if (!configComplete)
+          +        return;
+          +    // WiFi and GPS restart the device, so they need a long press
+          +    const bool needsHold = tile == 2 || tile == 3;
+          +    if (needsHold != longPress) {
+          +        if (needsHold)
+          +            lv_label_set_text(quickInfo, "Hold to switch (restarts)");
+          +        return;
+          +    }
+          +
+          +    meshtastic_Config_DeviceConfig &device = db.config.device;
+          +    auto buzzer = device.buzzer_mode;
+          +    if (tile == 0) {
+          +        db.uiConfig.alert_enabled = !db.uiConfig.alert_enabled;
+          +        if (db.uiConfig.ring_tone_id == 0)
+          +            db.uiConfig.ring_tone_id = 1;
+          +        const uint32_t tone = db.uiConfig.alert_enabled ? db.uiConfig.ring_tone_id : 0;
+          +        controller->sendConfig(ringtone[tone].rtttl, ownNode);
+          +        setBellText(db.uiConfig.banner_enabled, db.uiConfig.alert_enabled);
+          +        Themes::recolorButton(objects.home_bell_button, db.uiConfig.banner_enabled || db.uiConfig.alert_enabled);
+          +        controller->storeUIConfig(db.uiConfig);
+          +        // a buzzer mode that silences notifications would keep them off
+          +        if (db.uiConfig.alert_enabled && buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_DISABLED)
+          +            buzzer = meshtastic_Config_DeviceConfig_BuzzerMode_NOTIFICATIONS_ONLY;
+          +        if (db.uiConfig.alert_enabled && buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_SYSTEM_ONLY)
+          +            buzzer = meshtastic_Config_DeviceConfig_BuzzerMode_ALL_ENABLED;
+          +    } else if (tile == 1) {
+          +        const bool beeps = buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_ALL_ENABLED ||
+          +                           buzzer == meshtastic_Config_DeviceConfig_BuzzerMode_SYSTEM_ONLY;
+          +        buzzer = beeps ? meshtastic_Config_DeviceConfig_BuzzerMode_NOTIFICATIONS_ONLY
+          +                       : meshtastic_Config_DeviceConfig_BuzzerMode_ALL_ENABLED;
+          +    } else {
+          +        lv_obj_add_flag(quickPanel, LV_OBJ_FLAG_HIDDEN);
+          +        if (tile == 2) {
+          +            ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
+          +            lv_obj_send_event(objects.home_wlan_button, LV_EVENT_LONG_PRESSED, NULL);
+          +        } else if (tile == 3) {
+          +            lv_obj_send_event(objects.home_location_button, LV_EVENT_LONG_PRESSED, NULL);
+          +        } else {
+          +            // the restart / shutdown menu of the settings page
+          +            lv_obj_send_event(objects.basic_settings_reboot_button, LV_EVENT_CLICKED, NULL);
+          +        }
+          +        return;
+          +    }
+          +    if (buzzer != device.buzzer_mode) {
+          +        device.buzzer_mode = buzzer;
+          +        controller->sendConfig(meshtastic_Config_DeviceConfig{device}, ownNode);
+          +    }
+          +    updateQuickPanel();
+          +}
+          +
           +// the first press turns the screen on showing the lock screen, the second one unlocks
           +bool TFTView_320x240::unlockOnWakeKey(void)
           +{
@@ -1029,6 +1289,22 @@ jobs:
           +        }
           +        if (file)
           +            file.close();
+          +        File volumeFile = fileSystem.open("/l2volume.bin", "r");
+          +        uint8_t level = 0;
+          +        if (volumeFile && volumeFile.read(&level, 1) == 1 && level >= 1 && level <= 10)
+          +            l2Mp3Volume(level - l2Mp3Volume(0));
+          +        if (volumeFile)
+          +            volumeFile.close();
+          +        savedVolume = l2Mp3Volume(0);
+          +    }
+          +    if (savedVolume != l2Mp3Volume(0)) {
+          +        File volumeFile = fileSystem.open("/l2volume.bin", "w");
+          +        if (volumeFile) {
+          +            const uint8_t level = l2Mp3Volume(0);
+          +            volumeFile.write(&level, 1);
+          +            volumeFile.close();
+          +            savedVolume = level;
+          +        }
           +    }
           +    if (unreadByChat == savedUnread)
           +        return;
@@ -1150,7 +1426,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +6255,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +6509,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -1158,7 +1434,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +6266,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +6520,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -1166,7 +1442,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +6619,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +6873,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -1180,7 +1456,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +6967,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +7221,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -1206,7 +1482,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +7017,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +7271,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -1214,7 +1490,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,19 +7025,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +7279,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -1244,7 +1520,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +7054,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +7308,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -1265,7 +1541,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +7116,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +7370,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -1280,7 +1556,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +7453,10 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +7707,10 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -1291,7 +1567,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +7500,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +7754,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -1299,7 +1575,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +7980,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +8234,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -1307,8 +1583,12 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7283,6 +8171,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7281,8 +8423,17 @@ void TFTView_320x240::blankScreen(bool enable)
+           void TFTView_320x240::screenSaving(bool enabled)
+           {
                if (enabled) {
+          +        if (quickPanel)
+          +            lv_obj_add_flag(quickPanel, LV_OBJ_FLAG_HIDDEN);
                    pendingFocusRestoreOnMainLoad = false;
                    ILOG_DEBUG("showing blank screen");
           +        if (!lockOverlay) {
@@ -1321,7 +1601,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +8186,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +8442,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -1338,7 +1618,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7865,7 +8759,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +9015,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -1347,7 +1627,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +8779,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +9035,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -1356,7 +1636,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7948,14 +8842,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,14 +9098,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -1387,7 +1667,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +8903,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +9159,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -1396,7 +1676,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +8994,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +9250,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -1405,7 +1685,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +9003,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +9259,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -1415,7 +1695,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +9059,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +9315,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -1452,7 +1732,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +9228,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +9484,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -2374,6 +2654,52 @@ jobs:
                    }
           WIFI_PATCH_END
           git apply --whitespace=nowarn "$RUNNER_TEMP/wifi.patch"
+
+      - name: Volume level also for notifications
+        run: |
+          cat > "$RUNNER_TEMP/vol.patch" <<'VOL_PATCH_END'
+          diff --git a/src/AudioThread.h b/src/AudioThread.h
+          index 1386cd3..dbde6c9 100644
+          --- a/src/AudioThread.h
+          +++ b/src/AudioThread.h
+          @@ -55,6 +55,7 @@ class AudioThread : public concurrency::OSThread
+           #ifdef AUDIO_RTTTL_SAMPLE_RATE
+                   i2sRtttl->SetRate(AUDIO_RTTTL_SAMPLE_RATE);
+           #endif
+          +        audioOut->SetGain(notifyGain());
+                   if (i2sRtttl->begin(rtttlFile.get(), audioOut.get()))
+                       playLeadIn();
+               }
+          @@ -138,6 +139,9 @@ class AudioThread : public concurrency::OSThread
+               }
+           
+             private:
+          +    // notifications and beeps follow the volume level too; level 5 is the usual loudness
+          +    static float notifyGain() { return AUDIO_OUTPUT_GAIN * l2Mp3Gain() / 0.16f; }
+          +
+               void startMp3()
+               {
+                   if (!mp3Lock)
+          @@ -180,7 +184,7 @@ class AudioThread : public concurrency::OSThread
+                   mp3File = nullptr;
+                   mp3Done = false;
+                   xSemaphoreGive(mp3Lock);
+          -        audioOut->SetGain(AUDIO_OUTPUT_GAIN); // notification sounds keep their own level
+          +        audioOut->SetGain(notifyGain()); // notification sounds keep their own level
+               }
+           
+               static void decodeTask(void *arg)
+          @@ -238,7 +242,7 @@ class AudioThread : public concurrency::OSThread
+               {
+                   audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
+                   audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
+          -        audioOut->SetGain(AUDIO_OUTPUT_GAIN);
+          +        audioOut->SetGain(notifyGain());
+               };
+           
+               std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;
+          VOL_PATCH_END
+          git apply --whitespace=nowarn "$RUNNER_TEMP/vol.patch"
 
       - uses: actions/setup-python@v5
         with:
