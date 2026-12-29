@@ -86,10 +86,16 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..56c30e6 100644
+          index be3a290..b0b82a6 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -533,6 +533,65 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -1,4 +1,5 @@
+           #pragma once
+          +#include <map>
+           #include "graphics/common/ChatHistory.h"
+           
+           #include "graphics/common/MeshtasticView.h"
+          @@ -533,6 +534,66 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -119,6 +125,7 @@ jobs:
           +    lv_obj_t *homeDate = nullptr;
           +    lv_obj_t *cardValue[7] = {};
           +    char gpsText[32] = "";
+          +    std::map<uint32_t, uint16_t> unreadByChat;
           +    lv_obj_t *musicPanel = nullptr;
           +    lv_obj_t *musicTitle = nullptr;
           +    lv_obj_t *musicList = nullptr;
@@ -156,7 +163,7 @@ jobs:
            
                // animations
           diff --git a/include/lv_conf.h b/include/lv_conf.h
-          index 71cbee1..98ae0dc 100644
+          index 71cbee1..4e25ed1 100644
           --- a/include/lv_conf.h
           +++ b/include/lv_conf.h
           @@ -1055,7 +1055,7 @@
@@ -177,14 +184,25 @@ jobs:
            
            /** Montserrat 28 (compressed) */
            #define LV_FONT_MONTSERRAT_28_COMPRESSED 0
+          @@ -1213,7 +1213,7 @@
+           #endif /*LV_USE_FONT_MANAGER*/
+           
+           /** Use images as glyphs in label and span widgets, e.g. to render emojis. */
+          -#define LV_USE_IMGFONT 0
+          +#define LV_USE_IMGFONT 1
+           
+           /** FreeType */
+           #define LV_USE_FREETYPE 0
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..d53b1a7 100644
+          index e67738a..1f2e869 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
-          @@ -156,6 +156,91 @@ enum ScrollDirection {
+          @@ -156,6 +156,124 @@ enum ScrollDirection {
            
            extern const char *firmware_version;
            
+          +extern "C" const lv_image_dsc_t *l2ColorEmoji(uint32_t unicode);
+          +
           +namespace
           +{
           +// first line of a message, short enough for a quote
@@ -199,6 +217,37 @@ jobs:
           +    return line.substr(0, length) + "...";
           +}
           +
+          +const void *colorGlyph(const lv_font_t *font, uint32_t unicode, uint32_t, int32_t *offsetY, void *)
+          +{
+          +    const lv_image_dsc_t *image = l2ColorEmoji(unicode);
+          +    if (image)
+          +        *offsetY = -font->base_line; // bottom of the image on the bottom of the line
+          +    return image;
+          +}
+          +
+          +// same text font, with colour images for the emoji
+          +const lv_font_t *emojiFont(const lv_font_t *text)
+          +{
+          +    static struct {
+          +        const lv_font_t *text;
+          +        lv_font_t *font;
+          +    } cache[4];
+          +    for (auto &entry : cache) {
+          +        if (entry.text == text)
+          +            return entry.font;
+          +        if (!entry.text) {
+          +            lv_font_t *font = lv_imgfont_create(text->line_height, colorGlyph, nullptr);
+          +            if (!font)
+          +                break;
+          +            font->base_line = text->base_line;
+          +            font->fallback = text;
+          +            entry = {text, font};
+          +            return font;
+          +        }
+          +    }
+          +    return text;
+          +}
+          +
           +// 16 px text for chats; emoji only exist in the 14 px font, so use that one as fallback
           +const lv_font_t *chatFont(void)
           +{
@@ -209,7 +258,7 @@ jobs:
           +        font.fallback = &ui_font_montserrat_14;
           +        ready = true;
           +    }
-          +    return &font;
+          +    return emojiFont(&font);
           +}
           +
           +#define KB_EMOJI "\U0001F642"
@@ -224,7 +273,7 @@ jobs:
           +        font.fallback = &ui_font_montserrat_14;
           +        ready = true;
           +    }
-          +    return &font;
+          +    return emojiFont(&font);
           +}
           +
           +// ten letters per row instead of twelve, so every key is wider
@@ -273,7 +322,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +444,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +477,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
@@ -294,7 +343,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1208,6 +1307,7 @@ void TFTView_320x240::apply_hotfix(void)
+          @@ -1208,6 +1340,7 @@ void TFTView_320x240::apply_hotfix(void)
                    }
                }
            
@@ -302,7 +351,7 @@ jobs:
                NavigationPanelLayout::configure(objects.button_panel,
                                                 {objects.home_button, objects.nodes_button, objects.groups_button, objects.messages_button,
                                                  objects.map_button, objects.settings_button},
-          @@ -1502,6 +1602,11 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1635,11 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
@@ -314,7 +363,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -2839,35 +2944,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
+          @@ -2839,35 +2977,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
                    lv_obj_t *kb = lv_event_get_target_obj(e);
                    uint32_t btn_id = lv_keyboard_get_selected_button(kb);
            
@@ -352,7 +401,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3914,629 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3947,679 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -374,7 +423,7 @@ jobs:
           +    lv_obj_set_style_pad_all(button, 0, LV_PART_MAIN);
           +    lv_obj_add_event_cb(button, cb, LV_EVENT_SHORT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(action)));
           +    lv_obj_t *label = lv_label_create(button);
-          +    lv_obj_set_style_text_font(label, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_text_font(label, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
           +    lv_label_set_text(label, text);
           +    lv_obj_center(label);
           +    return button;
@@ -438,7 +487,7 @@ jobs:
           +{
           +    lv_obj_t *parent = lv_obj_get_parent(objects.message_input_area);
           +    lv_obj_set_width(objects.message_input_area, lv_pct(64));
-          +    lv_obj_set_style_text_font(objects.message_input_area, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_text_font(objects.message_input_area, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
           +    const char *const labels[] = {"\U0001F4CD", "\U0001F642"};
           +    const int offsets[] = {-65, -35};
           +    for (int i = 0; i < 2; i++) {
@@ -506,6 +555,10 @@ jobs:
           +            lv_obj_set_width(objects.messages_panel, panelWidth);
           +        }
           +    }
+          +
+          +    // an open conversation has nothing unread
+          +    if (conversation && activeMsgContainer)
+          +        unreadByChat.erase((uintptr_t)activeMsgContainer->user_data);
           +
           +    if (typing != typingLayout) {
           +        typingLayout = typing;
@@ -589,8 +642,8 @@ jobs:
           +                                 objects.map_button, objects.settings_button})
           +            lv_obj_set_style_bg_color(button, lv_color_black(), LV_PART_MAIN);
           +    }
-          +    lv_obj_align(objects.meshtastic_image, LV_ALIGN_LEFT_MID, 11, 0);
-          +    lv_obj_align(objects.meshtastic_label, LV_ALIGN_LEFT_MID, 53, 0);
+          +    lv_obj_align(objects.meshtastic_image, LV_ALIGN_LEFT_MID, -5, 0);
+          +    lv_obj_align(objects.meshtastic_label, LV_ALIGN_LEFT_MID, 37, 0);
           +    lv_obj_set_style_text_font(objects.meshtastic_label, &ui_font_montserrat_16, LV_PART_MAIN);
           +
           +    // Home: covers the original page, which stays reachable through the "More" card
@@ -614,7 +667,8 @@ jobs:
           +        lv_obj_t *card = box(homeCards, 0x24292f);
           +        lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
           +        lv_obj_set_size(card, lv_pct(48), 44);
-          +        lv_obj_align(card, i % 2 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, i % 2 ? -4 : 4, 62 + (i / 2) * 54);
+          +        const int place = i == 5 ? 6 : i == 6 ? 5 : i; // WiFi is shown before More
+          +        lv_obj_align(card, place % 2 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, place % 2 ? -4 : 4, 62 + (place / 2) * 54);
           +        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
           +        // WiFi restarts the device, so it needs a long press
           +        lv_obj_add_event_cb(card, ui_event_homeCard, i == 6 ? LV_EVENT_LONG_PRESSED : LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
@@ -763,13 +817,58 @@ jobs:
           +                if (found != messages.end())
           +                    container = found->second;
           +            }
-          +            auto history = chatHistories.find(container);
           +            lv_obj_t *preview = lv_obj_get_child(chat.second, 2);
-          +            if (!preview || history == chatHistories.end() || !history->second.size())
+          +            lv_obj_t *when = lv_obj_get_child(chat.second, 3);
+          +            lv_obj_t *badge = lv_obj_get_child(chat.second, 4);
+          +            if (!preview || !when || !badge)
           +                continue;
-          +            const std::string last = shorten(std::string(history->second.at(history->second.size() - 1).text.c_str()));
+          +
+          +            const auto unread = unreadByChat.find(chat.first);
+          +            if (unread == unreadByChat.end()) {
+          +                lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
+          +            } else {
+          +                lv_label_set_text_fmt(badge, "%u", (unsigned)unread->second);
+          +                lv_obj_remove_flag(badge, LV_OBJ_FLAG_HIDDEN);
+          +            }
+          +
+          +            auto history = chatHistories.find(container);
+          +            if (history == chatHistories.end() || !history->second.size())
+          +                continue;
+          +            const auto &entry = history->second.at(history->second.size() - 1);
+          +            const std::string full(entry.text.c_str());
+          +            std::string body = full, sender, time;
+          +
+          +            // first line is "[name] [yy/mm/dd] hh:mm", the message follows
+          +            const size_t end = full.find('\n');
+          +            if (end != std::string::npos) {
+          +                std::string header = full.substr(0, end);
+          +                body = full.substr(end + 1);
+          +                const size_t colon = header.rfind(':');
+          +                if (colon != std::string::npos && colon >= 2) {
+          +                    time = header.substr(colon - 2, 5);
+          +                    header.erase(colon - 2);
+          +                    header.erase(header.find_last_not_of(' ') + 1);
+          +                    if (header.size() >= 8 && header[header.size() - 3] == '/' && header[header.size() - 6] == '/') {
+          +                        const std::string date = header.substr(header.size() - 8);
+          +                        header.erase(header.size() - 8);
+          +                        header.erase(header.find_last_not_of(' ') + 1);
+          +                        char today[12] = "";
+          +                        const time_t now = actTime;
+          +                        if (VALID_TIME(now))
+          +                            strftime(today, sizeof(today), "%y/%m/%d", localtime(&now));
+          +                        if (date != today) // older message: day/month instead of the time
+          +                            time = date.substr(6, 2) + "/" + date.substr(3, 2);
+          +                    }
+          +                    sender = header;
+          +                }
+          +            }
+          +            if (entry.sent)
+          +                sender = "You";
+          +            const std::string last = shorten(sender.empty() ? body : sender + ": " + body);
           +            if (last != lv_label_get_text(preview))
           +                lv_label_set_text(preview, last.c_str());
+          +            if (time != lv_label_get_text(when))
+          +                lv_label_set_text(when, time.c_str());
           +        }
           +    }
           +}
@@ -982,7 +1081,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5781,7 +6488,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +6571,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -996,7 +1095,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +6836,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +6919,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -1022,7 +1121,7 @@ jobs:
            }
            
            /**
-          @@ -6165,19 +6893,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +6976,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -1052,7 +1151,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +6922,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +7005,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -1073,7 +1172,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +6984,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +7067,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -1088,7 +1187,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +7321,10 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +7404,10 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -1099,7 +1198,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +7368,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +7451,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -1107,7 +1206,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7283,6 +8038,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7283,6 +8121,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                if (enabled) {
                    pendingFocusRestoreOnMainLoad = false;
                    ILOG_DEBUG("showing blank screen");
@@ -1121,7 +1220,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +8053,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +8136,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -1138,7 +1237,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7948,6 +8709,14 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,10 +8792,19 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -1153,7 +1252,12 @@ jobs:
                if (!restore) {
                    // display msg popup if not already viewing the messages
                    if (container != activeMsgContainer || activePanel != objects.messages_panel) {
-          @@ -7994,6 +8763,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+                       unreadMessages++;
+          +            unreadByChat[to == UINT32_MAX ? ch : from]++;
+                       updateUnreadMessages();
+                       if (activePanel != objects.messages_panel && db.uiConfig.banner_enabled &&
+                           !db.channel[ch].settings.module_settings.is_muted) {
+          @@ -7994,6 +8847,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -1162,7 +1266,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +8854,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +8938,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -1171,7 +1275,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +8863,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +8947,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -1181,18 +1285,36 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +8919,18 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +9003,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
           +    // third child: preview of the last message
           +    lv_obj_t *preview = lv_label_create(chatBtn);
           +    lv_label_set_text(preview, "");
-          +    lv_obj_set_size(preview, lv_pct(96), 18);
+          +    lv_obj_set_size(preview, lv_pct(84), 18);
           +    lv_label_set_long_mode(preview, LV_LABEL_LONG_DOT);
-          +    lv_obj_set_style_text_font(preview, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_text_font(preview, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
           +    lv_obj_set_style_text_color(preview, lv_color_hex(0xb8c0c8), LV_PART_MAIN);
           +    lv_obj_align(preview, LV_ALIGN_BOTTOM_LEFT, 4, -4);
+          +    lv_obj_set_width(objects.chats_button_label, lv_pct(72));
+          +
+          +    // fourth and fifth child: time of the last message and number of unread ones
+          +    lv_obj_t *when = lv_label_create(chatBtn);
+          +    lv_label_set_text(when, "");
+          +    lv_obj_set_style_text_font(when, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_text_color(when, lv_color_hex(0xb8c0c8), LV_PART_MAIN);
+          +    lv_obj_align(when, LV_ALIGN_TOP_RIGHT, -6, 5);
+          +    lv_obj_t *badge = lv_label_create(chatBtn);
+          +    lv_obj_set_style_text_font(badge, &ui_font_montserrat_14, LV_PART_MAIN);
+          +    lv_obj_set_style_text_color(badge, lv_color_hex(0x10261a), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(badge, lv_color_hex(0x67ea94), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_hor(badge, 6, LV_PART_MAIN);
+          +    lv_obj_align(badge, LV_ALIGN_BOTTOM_RIGHT, -6, -5);
+          +    lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
+          +    unreadByChat.erase(index);
           +    lv_obj_align(objects.chats_button_label, LV_ALIGN_TOP_LEFT, 4, 4);
           +    lv_obj_set_style_text_font(objects.chats_button_label, &ui_font_montserrat_16, LV_PART_MAIN);
           +    lv_obj_set_style_text_color(objects.chats_button_label, lv_color_white(), LV_PART_MAIN);
@@ -1200,7 +1322,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +9070,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +9172,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -1888,6 +2010,66 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Add colour emoji
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse --branch v2026-09-24-unicode18_0 \
+            https://github.com/googlefonts/noto-emoji "$RUNNER_TEMP/noto"
+          git -C "$RUNNER_TEMP/noto" sparse-checkout set 2D/png/72
+          pip install pillow
+          cat > "$RUNNER_TEMP/gen_emoji.py" <<'EMOJI_PY_END'
+          import sys
+          from pathlib import Path
+          from PIL import Image
+
+          src, out, size = Path(sys.argv[1]), Path(sys.argv[2]), 16
+          ranges = [(0x2600, 0x27BF), (0x1F300, 0x1F5FF), (0x1F600, 0x1F64F), (0x1F680, 0x1F6FF), (0x1F900, 0x1F9FF)]
+          code = ['// Noto Color Emoji images, (c) Google, Apache License 2.0', '#include <lvgl.h>', '#include <stdlib.h>']
+          table = []
+          for first, last in ranges:
+              for cp in range(first, last + 1):
+                  path = src / f"emoji_u{cp:04x}.png"
+                  if not path.exists():
+                      continue
+                  image = Image.open(path).convert("RGBA")
+                  image = image.crop(image.getbbox())
+                  side = max(image.size)
+                  square = Image.new("RGBA", (side, side))
+                  square.paste(image, ((side - image.width) // 2, (side - image.height) // 2))
+                  pixels = square.resize((size, size), Image.LANCZOS).load()
+                  color, alpha = [], []
+                  for y in range(size):
+                      for x in range(size):
+                          r, g, b, a = pixels[x, y]
+                          value = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+                          color += [value & 0xFF, value >> 8]
+                          alpha.append(a)
+                  code.append(f"static const uint8_t d{cp:x}[] = {{{','.join(map(str, color + alpha))}}};")
+                  code.append(
+                      f"static const lv_image_dsc_t i{cp:x} = {{.header = {{.magic = LV_IMAGE_HEADER_MAGIC, "
+                      f".cf = LV_COLOR_FORMAT_RGB565A8, .w = {size}, .h = {size}, .stride = {size * 2}}}, "
+                      f".data_size = sizeof(d{cp:x}), .data = d{cp:x}}};")
+                  table.append(cp)
+          if len(table) < 500:
+              sys.exit(f"only {len(table)} emoji images found in {src}")
+          code.append("typedef struct { uint32_t unicode; const lv_image_dsc_t *image; } entry_t;")
+          code.append("static const entry_t table[] = {" + ",".join(f"{{0x{cp:x}, &i{cp:x}}}" for cp in table) + "};")
+          code.append("""static int compare(const void *key, const void *item)
+          {
+              const uint32_t a = *(const uint32_t *)key, b = ((const entry_t *)item)->unicode;
+              return a < b ? -1 : a > b;
+          }
+
+          const lv_image_dsc_t *l2ColorEmoji(uint32_t unicode)
+          {
+              const entry_t *found = bsearch(&unicode, table, sizeof(table) / sizeof(table[0]), sizeof(table[0]), compare);
+              return found ? found->image : NULL;
+          }""")
+          out.write_text("\n".join(code) + "\n")
+          print(f"{len(table)} emoji, {len(table) * size * size * 3 // 1024} KB of pixels")
+          EMOJI_PY_END
+          python "$RUNNER_TEMP/gen_emoji.py" "$RUNNER_TEMP/noto/2D/png/72" \
+            "$RUNNER_TEMP/device-ui/source/graphics/TFT/L2ColorEmoji.c"
 
       - name: Build
         run: |
