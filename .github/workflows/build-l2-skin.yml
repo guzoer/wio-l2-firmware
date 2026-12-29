@@ -2701,6 +2701,14 @@ jobs:
           VOL_PATCH_END
           git apply --whitespace=nowarn "$RUNNER_TEMP/vol.patch"
 
+      - name: Get LovyanGFX from GitHub
+        run: |
+          # the PlatformIO registry fails to install this version, so take the same tag from GitHub
+          ini=variants/esp32s3/seeed_wio_tracker_L2/platformio.ini
+          sed -i 's#lovyan03/LovyanGFX@1.2.35#https://github.com/lovyan03/LovyanGFX/archive/refs/tags/1.2.35.zip#' "$ini"
+          grep -n "LovyanGFX" "$ini"
+          grep -q "LovyanGFX/archive/refs/tags/1.2.35.zip" "$ini"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
