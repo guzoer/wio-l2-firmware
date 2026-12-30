@@ -1496,7 +1496,7 @@ jobs:
           +    lv_obj_set_style_bg_opa(lockMessages, LV_OPA_COVER, LV_PART_MAIN);
           +    lv_obj_set_style_radius(lockMessages, 8, LV_PART_MAIN);
           +    lv_obj_set_style_pad_all(lockMessages, 6, LV_PART_MAIN);
-          +    lv_label_set_text(text(&ui_font_montserrat_14, 0x808080, LV_ALIGN_BOTTOM_MID, 0, -14), "Press wake button twice to unlock");
+          +    lv_label_set_text(text(&ui_font_montserrat_14, 0x808080, LV_ALIGN_BOTTOM_MID, 0, -14), "Double press WAKE to unlock");
           +
           +    updateLockScreen();
           +    lockTimer = lv_timer_create([](lv_timer_t *) { THIS->updateLockScreen(); }, 1000, NULL);
