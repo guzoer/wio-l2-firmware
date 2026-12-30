@@ -26,13 +26,15 @@ jobs:
           cat > "$RUNNER_TEMP/mui.patch" <<'MUI_PATCH_END'
           diff --git a/include/comms/L2FileServer.h b/include/comms/L2FileServer.h
           new file mode 100644
-          index 0000000..846a6e9
+          index 0000000..1920f8b
           --- /dev/null
           +++ b/include/comms/L2FileServer.h
-          @@ -0,0 +1,77 @@
+          @@ -0,0 +1,108 @@
           +#pragma once
           +// A small web page on the local network to copy files from a phone to the SD card
+          +#include <cstddef>
           +#include <cstdint>
+          +#include <cstring>
           +#include <string>
           +
           +class IStorage;
@@ -100,6 +102,35 @@ jobs:
           +        from = to + 1;
           +    }
           +    return true;
+          +}
+          +
+          +// what the first bytes of a file say it is
+          +inline const char *kindOf(const uint8_t *data, size_t length)
+          +{
+          +    auto is = [data, length](size_t at, const char *text) { return length >= at + 4 && memcmp(data + at, text, 4) == 0; };
+          +    if (length >= 3 && memcmp(data, "ID3", 3) == 0)
+          +        return "MP3";
+          +    if (length >= 2 && data[0] == 0xFF && (data[1] & 0xE6) == 0xE2) // MPEG audio, layer III
+          +        return "MP3";
+          +    if (is(4, "ftyp"))
+          +        return "M4A/MP4";
+          +    if (is(0, "RIFF"))
+          +        return "WAV";
+          +    if (is(0, "OggS"))
+          +        return "Ogg";
+          +    if (is(0, "fLaC"))
+          +        return "FLAC";
+          +    if (is(0, "\x1A\x45\xDF\xA3"))
+          +        return "WebM";
+          +    return "unknown";
+          +}
+          +
+          +// to compare what arrived with what the card gives back (FNV-1a)
+          +inline uint32_t checksum(uint32_t sum, const uint8_t *data, size_t length)
+          +{
+          +    for (size_t i = 0; i < length; i++)
+          +        sum = (sum ^ data[i]) * 16777619u;
+          +    return sum;
           +}
           +
           +// false without a WiFi connection; user is "wio", pin receives the password of this session
@@ -522,10 +553,10 @@ jobs:
            #define LV_USE_FREETYPE 0
           diff --git a/source/comms/L2FileServer.cpp b/source/comms/L2FileServer.cpp
           new file mode 100644
-          index 0000000..b85eb7f
+          index 0000000..2ecf61d
           --- /dev/null
           +++ b/source/comms/L2FileServer.cpp
-          @@ -0,0 +1,328 @@
+          @@ -0,0 +1,387 @@
           +#include "comms/L2FileServer.h"
           +
           +#if defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4)
@@ -535,6 +566,7 @@ jobs:
           +#include <WebServer.h>
           +#include <WiFi.h>
           +#include <atomic>
+          +#include <esp_heap_caps.h>
           +#include <esp_random.h>
           +#include <memory>
           +#include <mutex>
@@ -555,7 +587,13 @@ jobs:
           +WebServer *server = nullptr;
           +std::unique_ptr<IFile> file;
           +std::string path;
-          +std::vector<uint8_t> buffer;
+          +// in internal memory and aligned: the card is written straight from it
+          +uint8_t *buffer = nullptr;
+          +size_t buffered = 0;
+          +uint32_t received = 0; // bytes of the current file
+          +uint32_t sum = 0;      // and their checksum
+          +std::string kind;
+          +std::string report; // what the phone is told after an upload
           +bool failed = false;
           +
           +const char page[] =
@@ -566,46 +604,6 @@ jobs:
           +    "<p><input type=file name=f multiple required></p>"
           +    "<p><button style='font-size:18px;padding:10px 24px'>Upload</button></p></form>"
           +    "<h3>Download from the card</h3>";
-          +
-          +void touch()
-          +{
-          +    std::lock_guard<std::mutex> guard(lock);
-          +    lastActivity = millis();
-          +}
-          +
-          +bool allowed()
-          +{
-          +    return server->authenticate("wio", password);
-          +}
-          +
-          +bool flush()
-          +{
-          +    if (buffer.empty())
-          +        return true;
-          +    const bool ok = file && file->write(buffer.data(), buffer.size()) == (int32_t)buffer.size();
-          +    buffer.clear();
-          +    return ok;
-          +}
-          +
-          +// drop what has been written of a file that did not arrive completely
-          +void discard()
-          +{
-          +    if (file) {
-          +        file.reset();
-          +        card->remove(path.c_str());
-          +    }
-          +    buffer.clear();
-          +}
-          +
-          +void finish(bool ok)
-          +{
-          +    std::lock_guard<std::mutex> guard(lock);
-          +    current.busy = false;
-          +    current.failed = !ok;
-          +    if (ok)
-          +        current.files++;
-          +    lastActivity = millis();
-          +}
           +
           +// text shown in the page
           +std::string html(const std::string &text)
@@ -621,6 +619,80 @@ jobs:
           +        else
           +            out += c;
           +    return out;
+          +}
+          +
+          +void touch()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    lastActivity = millis();
+          +}
+          +
+          +bool allowed()
+          +{
+          +    return server->authenticate("wio", password);
+          +}
+          +
+          +bool flush()
+          +{
+          +    if (!buffered)
+          +        return true;
+          +    const bool ok = file && file->write(buffer, buffered) == (int32_t)buffered;
+          +    buffered = 0;
+          +    return ok;
+          +}
+          +
+          +bool append(const uint8_t *data, size_t length)
+          +{
+          +    received += length;
+          +    sum = checksum(sum, data, length);
+          +    while (length) {
+          +        const size_t part = length < c_chunk - buffered ? length : c_chunk - buffered;
+          +        memcpy(buffer + buffered, data, part);
+          +        buffered += part;
+          +        data += part;
+          +        length -= part;
+          +        if (buffered == c_chunk && !flush())
+          +            return false;
+          +    }
+          +    return true;
+          +}
+          +
+          +// read the file back: true if the card holds exactly what has arrived
+          +bool verify()
+          +{
+          +    std::unique_ptr<IFile> input = card->open(path.c_str(), OpenMode::Read);
+          +    if (!input || input->size() != received)
+          +        return false;
+          +    uint32_t check = 2166136261u, total = 0;
+          +    while (total < received && !stopping) {
+          +        const int32_t length = input->read(buffer, c_chunk);
+          +        if (length <= 0)
+          +            break;
+          +        check = checksum(check, buffer, length);
+          +        total += length;
+          +        touch();
+          +    }
+          +    return total == received && check == sum;
+          +}
+          +
+          +// drop what has been written of a file that did not arrive completely
+          +void discard()
+          +{
+          +    if (file) {
+          +        file.reset();
+          +        card->remove(path.c_str());
+          +    }
+          +    buffered = 0;
+          +}
+          +
+          +void finish(bool ok)
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    current.busy = false;
+          +    current.failed = !ok;
+          +    if (ok)
+          +        current.files++;
+          +    lastActivity = millis();
           +}
           +
           +// a path as a query value
@@ -690,13 +762,12 @@ jobs:
           +    server->setContentLength(size);
           +    server->send(200, "application/octet-stream", "");
           +
-          +    std::vector<uint8_t> chunk(c_chunk);
           +    uint64_t sent = 0;
           +    while (sent < size && !stopping && server->client().connected()) {
-          +        const int32_t length = input->read(chunk.data(), chunk.size());
+          +        const int32_t length = input->read(buffer, c_chunk);
           +        if (length <= 0)
           +            break;
-          +        if (server->client().write(chunk.data(), length) != static_cast<size_t>(length))
+          +        if (server->client().write(buffer, length) != static_cast<size_t>(length))
           +            break;
           +        sent += length;
           +        std::lock_guard<std::mutex> guard(lock);
@@ -726,7 +797,10 @@ jobs:
           +        path = std::string(folder) + "/" + name;
           +        card->mkdir(folder);
           +        file = card->open(path.c_str(), OpenMode::Write);
-          +        buffer.reserve(c_chunk + HTTP_UPLOAD_BUFLEN);
+          +        buffered = 0;
+          +        received = 0;
+          +        sum = 2166136261u;
+          +        kind.clear();
           +        {
           +            std::lock_guard<std::mutex> guard(lock);
           +            current.busy = file != nullptr;
@@ -739,8 +813,9 @@ jobs:
           +            finish(false);
           +        }
           +    } else if (upload.status == UPLOAD_FILE_WRITE && file) {
-          +        buffer.insert(buffer.end(), upload.buf, upload.buf + upload.currentSize);
-          +        if (buffer.size() >= c_chunk && !flush()) { // card full or gone
+          +        if (kind.empty() && upload.currentSize)
+          +            kind = kindOf(upload.buf, upload.currentSize);
+          +        if (!append(upload.buf, upload.currentSize)) { // card full or gone
           +            discard();
           +            failed = true;
           +            finish(false);
@@ -750,14 +825,21 @@ jobs:
           +        current.bytes += upload.currentSize;
           +        lastActivity = millis();
           +    } else if (upload.status == UPLOAD_FILE_END && file) {
-          +        if (flush()) {
-          +            file.reset();
-          +            finish(true);
+          +        const std::string name = safeName(upload.filename.c_str());
+          +        const bool written = flush();
+          +        file.reset(); // closed, so that reading it asks the card
+          +        const bool ok = written && verify();
+          +        if (ok) {
+          +            report += "<p>" + html(name) + ": " + std::to_string(received) + " bytes, checked on the card, type " + kind;
+          +            if (std::string(folderFor(name)) == "/music" && kind != "MP3")
+          +                report += "<br><b>This is not an MP3 file inside, the player cannot play it.</b>";
+          +            report += "</p>";
           +        } else {
-          +            discard();
+          +            card->remove(path.c_str());
+          +            report += "<p><b>" + html(name) + ": the card did not keep it correctly, removed.</b></p>";
           +            failed = true;
-          +            finish(false);
           +        }
+          +        finish(ok);
           +    } else if (upload.status == UPLOAD_FILE_ABORTED && file) {
           +        discard();
           +        failed = true;
@@ -775,7 +857,8 @@ jobs:
           +    server->stop();
           +    delete server;
           +    server = nullptr;
-          +    std::vector<uint8_t>().swap(buffer);
+          +    heap_caps_free(buffer);
+          +    buffer = nullptr;
           +    running = false;
           +    vTaskDelete(NULL);
           +}
@@ -786,6 +869,10 @@ jobs:
           +    if (running || !storage || WiFi.status() != WL_CONNECTED)
           +        return false;
           +    card = storage;
+          +    buffer = static_cast<uint8_t *>(heap_caps_aligned_alloc(64, c_chunk, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+          +    if (!buffer)
+          +        return false;
+          +    report.clear();
           +    snprintf(password, sizeof(password), "%06u", (unsigned)(esp_random() % 1000000));
           +    stopping = false;
           +    failed = false;
@@ -804,10 +891,11 @@ jobs:
           +                return server->requestAuthentication();
           +            const bool error = failed;
           +            failed = false;
-          +            server->send(error ? 500 : 200, "text/html",
-          +                         error ? "<meta name=viewport content='width=device-width'><p>Upload failed (card full?)</p>"
-          +                                 "<a href=/>Back</a>"
-          +                               : "<meta name=viewport content='width=device-width'><p>Saved.</p><a href=/>Send more</a>");
+          +            std::string body = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>";
+          +            body += error ? "<p>Upload failed (card full?)</p>" : "<p>Saved.</p>";
+          +            body += report + "<a href=/>Back</a>";
+          +            report.clear();
+          +            server->send(error ? 500 : 200, "text/html", body.c_str());
           +        },
           +        receive);
           +    server->begin();
@@ -816,6 +904,8 @@ jobs:
           +        server->stop();
           +        delete server;
           +        server = nullptr;
+          +        heap_caps_free(buffer);
+          +        buffer = nullptr;
           +        running = false;
           +        return false;
           +    }
