@@ -24,6 +24,151 @@ jobs:
           git clone https://github.com/meshtastic/device-ui "$UI"
           git -C "$UI" checkout "$COMMIT"
           cat > "$RUNNER_TEMP/mui.patch" <<'MUI_PATCH_END'
+          diff --git a/include/comms/L2Weather.h b/include/comms/L2Weather.h
+          new file mode 100644
+          index 0000000..4a53392
+          --- /dev/null
+          +++ b/include/comms/L2Weather.h
+          @@ -0,0 +1,139 @@
+          +#pragma once
+          +// Weather from Open-Meteo (https://open-meteo.com, free for non-commercial use)
+          +#include <cstdint>
+          +#include <cstdlib>
+          +#include <cstring>
+          +#include <ctime>
+          +#include <string>
+          +
+          +// used until the GPS has given a position once (Jakarta)
+          +#ifndef L2_WEATHER_LAT
+          +#define L2_WEATHER_LAT -6.20
+          +#endif
+          +#ifndef L2_WEATHER_LON
+          +#define L2_WEATHER_LON 106.82
+          +#endif
+          +
+          +struct L2Weather {
+          +    static constexpr int c_maxHours = 16;
+          +    struct Hour {
+          +        time_t time;
+          +        int temp, rain, code;
+          +        bool day;
+          +    };
+          +    bool valid = false;
+          +    int temp = 0, feels = 0, humidity = 0, code = 0;
+          +    bool day = true;
+          +    time_t updated = 0;
+          +    int hours = 0;
+          +    Hour hour[c_maxHours] = {};
+          +
+          +    static bool isRain(int code) { return code >= 51; }
+          +
+          +    static const char *describe(int code)
+          +    {
+          +        if (code == 0)
+          +            return "Clear";
+          +        if (code == 1)
+          +            return "Mostly clear";
+          +        if (code == 2)
+          +            return "Partly cloudy";
+          +        if (code == 3)
+          +            return "Cloudy";
+          +        if (code <= 48)
+          +            return "Fog";
+          +        if (code <= 57)
+          +            return "Drizzle";
+          +        if (code <= 67)
+          +            return "Rain";
+          +        if (code <= 77)
+          +            return "Snow";
+          +        if (code <= 82)
+          +            return "Showers";
+          +        if (code <= 86)
+          +            return "Snow showers";
+          +        return "Thunderstorm";
+          +    }
+          +
+          +    // reads the answer of /v1/forecast with current= and hourly= values and timeformat=unixtime
+          +    bool parse(const std::string &json)
+          +    {
+          +        const std::string now = section(json, "\"current\":{");
+          +        const std::string hourly = section(json, "\"hourly\":{");
+          +        double value = 0;
+          +        if (!number(now, "temperature_2m", value))
+          +            return false;
+          +        temp = nearest(value);
+          +        feels = number(now, "apparent_temperature", value) ? nearest(value) : temp;
+          +        humidity = number(now, "relative_humidity_2m", value) ? nearest(value) : 0;
+          +        code = number(now, "weather_code", value) ? nearest(value) : 0;
+          +        day = !number(now, "is_day", value) || value > 0.5;
+          +        updated = number(now, "time", value) ? static_cast<time_t>(value) : 0;
+          +
+          +        double times[c_maxHours], temps[c_maxHours], rains[c_maxHours], codes[c_maxHours], days[c_maxHours];
+          +        const int count = list(hourly, "time", times);
+          +        if (count > list(hourly, "temperature_2m", temps) || count > list(hourly, "weather_code", codes))
+          +            return false;
+          +        const int rainCount = list(hourly, "precipitation_probability", rains);
+          +        const int dayCount = list(hourly, "is_day", days);
+          +        hours = count;
+          +        for (int i = 0; i < count; i++)
+          +            hour[i] = {static_cast<time_t>(times[i]), nearest(temps[i]), i < rainCount ? nearest(rains[i]) : 0, nearest(codes[i]),
+          +                       i >= dayCount || days[i] > 0.5};
+          +        valid = true;
+          +        return true;
+          +    }
+          +
+          +  private:
+          +    static int nearest(double value) { return static_cast<int>(value < 0 ? value - 0.5 : value + 0.5); }
+          +
+          +    static std::string section(const std::string &json, const char *start)
+          +    {
+          +        const size_t from = json.find(start);
+          +        if (from == std::string::npos)
+          +            return "";
+          +        const size_t to = json.find('}', from);
+          +        return to == std::string::npos ? "" : json.substr(from, to - from);
+          +    }
+          +
+          +    static bool number(const std::string &part, const char *key, double &value)
+          +    {
+          +        const std::string name = std::string("\"") + key + "\":";
+          +        const size_t at = part.find(name);
+          +        if (at == std::string::npos)
+          +            return false;
+          +        const char *from = part.c_str() + at + name.size();
+          +        char *end = nullptr;
+          +        value = strtod(from, &end);
+          +        return end != from;
+          +    }
+          +
+          +    static int list(const std::string &part, const char *key, double *values)
+          +    {
+          +        const std::string name = std::string("\"") + key + "\":[";
+          +        const size_t at = part.find(name);
+          +        if (at == std::string::npos)
+          +            return 0;
+          +        const char *from = part.c_str() + at + name.size();
+          +        int count = 0;
+          +        while (count < c_maxHours && *from && *from != ']') {
+          +            char *end = nullptr;
+          +            values[count] = strtod(from, &end);
+          +            if (end == from) { // "null"
+          +                values[count] = 0;
+          +                while (*end && *end != ',' && *end != ']')
+          +                    end++;
+          +            }
+          +            count++;
+          +            from = *end == ',' ? end + 1 : end;
+          +        }
+          +        return count;
+          +    }
+          +};
+          +
+          +namespace l2weather {
+          +// starts a download in the background; false if one is already running or there is no network
+          +bool fetch(double lat, double lon);
+          +// true once after a download has finished; on success the result is stored in weather
+          +bool take(L2Weather &weather, bool &ok);
+          +} // namespace l2weather
           diff --git a/include/graphics/DeviceGUI.h b/include/graphics/DeviceGUI.h
           index 741bcf2..1dc1731 100644
           --- a/include/graphics/DeviceGUI.h
@@ -99,16 +244,17 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..37c23a0 100644
+          index be3a290..d8f09bf 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -1,4 +1,5 @@
+          @@ -1,4 +1,6 @@
            #pragma once
+          +#include "comms/L2Weather.h"
           +#include <map>
            #include "graphics/common/ChatHistory.h"
            
            #include "graphics/common/MeshtasticView.h"
-          @@ -119,6 +120,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -119,6 +121,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                void blankScreen(bool enable) override;
                void screenSaving(bool enabled) override;
                bool isScreenLocked(void) override;
@@ -116,7 +262,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +535,83 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +536,104 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -144,7 +290,28 @@ jobs:
           +    lv_obj_t *homeCards = nullptr;
           +    lv_obj_t *homeClock = nullptr;
           +    lv_obj_t *homeDate = nullptr;
-          +    lv_obj_t *cardValue[7] = {};
+          +    lv_obj_t *cardValue[8] = {};
+          +
+          +    // weather: under the date, its Home card and a page with the next hours
+          +    void createWeather(void);
+          +    void openWeather(void);
+          +    void updateWeather(void); // once a second: download when due and show the result
+          +    void showWeather(void);
+          +    L2Weather weather;
+          +    double weatherLat = L2_WEATHER_LAT;
+          +    double weatherLon = L2_WEATHER_LON;
+          +    bool weatherOwnPosition = false;
+          +    uint32_t weatherTried = 0; // lv_tick of the last download, 0 for never
+          +    bool weatherOk = false;
+          +    lv_obj_t *homeTemp = nullptr;
+          +    lv_obj_t *homeSky = nullptr;
+          +    lv_obj_t *homeIcon = nullptr;
+          +    lv_obj_t *weatherPage = nullptr;
+          +    lv_obj_t *weatherStrip = nullptr;
+          +    lv_obj_t *weatherNowIcon = nullptr;
+          +    lv_obj_t *weatherClock = nullptr;
+          +    lv_obj_t *weatherNow[4]{}; // temperature, sky, feels like, humidity
+          +    lv_obj_t *weatherFooter = nullptr;
           +    char gpsText[32] = "";
           +    std::map<uint32_t, uint16_t> unreadByChat;
           +    std::map<uint32_t, uint16_t> savedUnread; // copy of what is in the file
@@ -231,8 +398,105 @@ jobs:
            
            /** FreeType */
            #define LV_USE_FREETYPE 0
+          diff --git a/source/comms/L2Weather.cpp b/source/comms/L2Weather.cpp
+          new file mode 100644
+          index 0000000..899d0f8
+          --- /dev/null
+          +++ b/source/comms/L2Weather.cpp
+          @@ -0,0 +1,91 @@
+          +#include "comms/L2Weather.h"
+          +
+          +#if defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4)
+          +
+          +#include <HTTPClient.h>
+          +#include <WiFi.h>
+          +#include <atomic>
+          +#include <cstdio>
+          +
+          +namespace l2weather {
+          +namespace {
+          +std::atomic<bool> running{false};
+          +std::atomic<bool> finished{false};
+          +L2Weather result; // written by the task before finished is set, read only after that
+          +bool resultOk = false;
+          +double latitude, longitude;
+          +
+          +void download(void *)
+          +{
+          +    resultOk = false;
+          +    { // the objects must be gone before the task deletes itself
+          +        char url[400];
+          +        // two decimals (about 1 km) are enough for a forecast and do not give away the exact position
+          +        snprintf(url, sizeof(url),
+          +                 "http://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
+          +                 "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,is_day"
+          +                 "&hourly=temperature_2m,precipitation_probability,weather_code,is_day"
+          +                 "&forecast_hours=14&timeformat=unixtime",
+          +                 latitude, longitude);
+          +        HTTPClient http;
+          +        http.useHTTP10(true); // no chunked answer
+          +        if (http.begin(url)) {
+          +            http.setConnectTimeout(8000);
+          +            http.setTimeout(8000);
+          +            if (http.GET() == HTTP_CODE_OK) {
+          +                L2Weather weather;
+          +                const String body = http.getString();
+          +                if (weather.parse(body.c_str())) {
+          +                    result = weather;
+          +                    resultOk = true;
+          +                }
+          +            }
+          +            http.end();
+          +        }
+          +    }
+          +    finished = true;
+          +    vTaskDelete(NULL);
+          +}
+          +} // namespace
+          +
+          +bool fetch(double lat, double lon)
+          +{
+          +    if (running || WiFi.status() != WL_CONNECTED)
+          +        return false;
+          +    latitude = lat;
+          +    longitude = lon;
+          +    running = true;
+          +    if (xTaskCreate(download, "weather", 8192, NULL, 1, NULL) != pdPASS) {
+          +        running = false;
+          +        return false;
+          +    }
+          +    return true;
+          +}
+          +
+          +bool take(L2Weather &weather, bool &ok)
+          +{
+          +    if (!finished)
+          +        return false;
+          +    ok = resultOk;
+          +    if (ok)
+          +        weather = result;
+          +    finished = false;
+          +    running = false;
+          +    return true;
+          +}
+          +} // namespace l2weather
+          +
+          +#else
+          +
+          +namespace l2weather {
+          +bool fetch(double, double)
+          +{
+          +    return false;
+          +}
+          +bool take(L2Weather &, bool &)
+          +{
+          +    return false;
+          +}
+          +} // namespace l2weather
+          +
+          +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..50ec7a6 100644
+          index e67738a..26293cb 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -95,6 +95,10 @@ static void normalizeShortName4(char out[5], const char *text)
@@ -442,7 +706,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3943,983 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3943,1216 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -538,6 +802,226 @@ jobs:
           +#endif
           +}
           +
+          +// a small picture made of plain shapes, so that no image files are needed
+          +static void drawWeatherIcon(lv_obj_t *icon, int code, bool day)
+          +{
+          +    const int size = lv_obj_get_style_width(icon, LV_PART_MAIN);
+          +    lv_obj_clean(icon);
+          +    auto shape = [icon, size](int x, int y, int w, int h, uint32_t color) {
+          +        lv_obj_t *obj = lv_obj_create(icon);
+          +        lv_obj_remove_style_all(obj);
+          +        lv_obj_set_pos(obj, x * size / 24, y * size / 24);
+          +        lv_obj_set_size(obj, w * size / 24, h * size / 24);
+          +        lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+          +        lv_obj_set_style_bg_color(obj, lv_color_hex(color), LV_PART_MAIN);
+          +        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+          +        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+          +    };
+          +    const uint32_t sun = day ? 0xf5b942 : 0xaab4c8; // a pale disc at night
+          +    if (code <= 1) {
+          +        shape(5, 5, 14, 14, sun);
+          +        return;
+          +    }
+          +    if (code == 45 || code == 48) {
+          +        for (int i = 0; i < 3; i++)
+          +            shape(2 + i % 2 * 2, 7 + i * 5, 18, 2, 0x9fb0c4);
+          +        return;
+          +    }
+          +    const bool wet = L2Weather::isRain(code);
+          +    const uint32_t cloud = wet ? 0x9fb0c4 : 0xcfd8e3;
+          +    if (code == 2)
+          +        shape(3, 2, 11, 11, sun);
+          +    shape(6, 6, 10, 10, cloud);
+          +    shape(12, 9, 8, 8, cloud);
+          +    shape(2, 11, 20, 8, cloud);
+          +    if (!wet)
+          +        return;
+          +    const uint32_t drop = code >= 95 ? 0xffd23f : 0x59b7ff;
+          +    for (int i = 0; i < 3; i++)
+          +        shape(7 + i * 4, 20, 2, 4, drop);
+          +}
+          +
+          +static lv_obj_t *weatherBox(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color)
+          +{
+          +    lv_obj_t *obj = lv_obj_create(parent);
+          +    lv_obj_remove_style_all(obj);
+          +    lv_obj_set_pos(obj, x, y);
+          +    lv_obj_set_size(obj, w, h);
+          +    lv_obj_set_style_bg_color(obj, lv_color_hex(color), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
+          +    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+          +    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+          +    return obj;
+          +}
+          +
+          +static lv_obj_t *weatherText(lv_obj_t *parent, const lv_font_t *font, uint32_t color, lv_align_t align, int x, int y)
+          +{
+          +    lv_obj_t *label = lv_label_create(parent);
+          +    lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
+          +    lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
+          +    lv_label_set_text(label, "");
+          +    lv_obj_align(label, align, x, y);
+          +    return label;
+          +}
+          +
+          +void TFTView_320x240::createWeather(void)
+          +{
+          +    // Home: under the date
+          +    lv_obj_align(homeDate, LV_ALIGN_TOP_RIGHT, -10, 3);
+          +    homeTemp = weatherText(homeCards, &lv_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_RIGHT, -10, 21);
+          +    homeSky = weatherText(homeCards, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_RIGHT, -10, 41);
+          +    homeIcon = weatherBox(homeCards, 0, 0, 22, 22, 0x000000);
+          +    lv_obj_set_style_bg_opa(homeIcon, LV_OPA_TRANSP, LV_PART_MAIN);
+          +    lv_obj_add_flag(homeIcon, LV_OBJ_FLAG_HIDDEN);
+          +
+          +    // full screen page
+          +    weatherPage = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
+          +    lv_obj_set_style_radius(weatherPage, 0, LV_PART_MAIN);
+          +    lv_obj_add_flag(weatherPage, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    lv_obj_t *back = weatherBox(weatherPage, 6, 4, 40, 28, 0x24292f);
+          +    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_set_ext_click_area(back, 6);
+          +    lv_obj_add_event_cb(
+          +        back, [](lv_event_t *) { lv_obj_add_flag(THIS->weatherPage, LV_OBJ_FLAG_HIDDEN); }, LV_EVENT_CLICKED, NULL);
+          +    lv_label_set_text(weatherText(back, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_CENTER, 0, 0), LV_SYMBOL_LEFT);
+          +    lv_label_set_text(weatherText(weatherPage, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 56, 9), "Weather");
+          +    weatherClock = weatherText(weatherPage, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_RIGHT, -10, 10);
+          +
+          +    lv_obj_t *now = weatherBox(weatherPage, 8, 36, 304, 58, 0x24292f);
+          +    weatherNowIcon = weatherBox(now, 8, 9, 40, 40, 0x24292f);
+          +    weatherNow[0] = weatherText(now, &lv_font_montserrat_20, 0xffffff, LV_ALIGN_TOP_LEFT, 58, 8);
+          +    weatherNow[1] = weatherText(now, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 58, 34);
+          +    weatherNow[2] = weatherText(now, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_RIGHT, -10, 10);
+          +    weatherNow[3] = weatherText(now, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_RIGHT, -10, 32);
+          +
+          +    // six hours are visible, swipe for the later ones
+          +    weatherStrip = weatherBox(weatherPage, 0, 100, 320, 112, 0x000000);
+          +    lv_obj_add_flag(weatherStrip, lv_obj_flag_t(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+          +    lv_obj_set_style_radius(weatherStrip, 0, LV_PART_MAIN);
+          +    lv_obj_set_scroll_dir(weatherStrip, LV_DIR_HOR);
+          +    lv_obj_set_style_pad_right(weatherStrip, 6, LV_PART_MAIN);
+          +
+          +    weatherFooter = weatherText(weatherPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 8, 218);
+          +}
+          +
+          +void TFTView_320x240::openWeather(void)
+          +{
+          +    lv_obj_remove_flag(weatherPage, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(weatherPage);
+          +    lv_obj_scroll_to_x(weatherStrip, 0, LV_ANIM_OFF);
+          +    // older than ten minutes: ask again now
+          +    if (weatherTried && lv_tick_elaps(weatherTried) > 10 * 60 * 1000)
+          +        weatherTried = 0;
+          +    showWeather();
+          +}
+          +
+          +void TFTView_320x240::updateWeather(void)
+          +{
+          +    bool ok = false;
+          +    if (l2weather::take(weather, ok)) {
+          +        weatherOk = ok;
+          +        showWeather();
+          +    }
+          +    // once a minute: the clock and the hours move on
+          +    static long shownMinute = -1;
+          +    if (actTime / 60 != shownMinute) {
+          +        shownMinute = actTime / 60;
+          +        showWeather();
+          +    }
+          +    // every half hour, or after two minutes if the last try failed
+          +    const uint32_t wait = weatherOk ? 30 * 60 * 1000 : 2 * 60 * 1000;
+          +    if ((!weatherTried || lv_tick_elaps(weatherTried) > wait) && l2weather::fetch(weatherLat, weatherLon)) {
+          +        weatherTried = lv_tick_get() | 1;
+          +        showWeather();
+          +    }
+          +}
+          +
+          +void TFTView_320x240::showWeather(void)
+          +{
+          +    const time_t now = actTime;
+          +    const bool clockSet = VALID_TIME(now);
+          +    const char *const hourFormat = db.config.display.use_12h_clock ? "%I:%M" : "%H:%M";
+          +    auto format = [hourFormat](char *out, size_t size, time_t time) { strftime(out, size, hourFormat, localtime(&time)); };
+          +
+          +    // the hours still to come
+          +    int first = 0;
+          +    while (clockSet && first < weather.hours && weather.hour[first].time <= now)
+          +        first++;
+          +    const int count = weather.hours - first < 12 ? weather.hours - first : 12;
+          +    const bool stale = !weather.valid || (clockSet && now - weather.updated > 2 * 60 * 60);
+          +
+          +    // Home, under the date and on the card
+          +    lv_obj_set_flag(homeIcon, LV_OBJ_FLAG_HIDDEN, stale);
+          +    if (stale) {
+          +        lv_label_set_text(homeTemp, "");
+          +        lv_label_set_text(homeSky, "");
+          +        lv_label_set_text(cardValue[7], weatherTried && !weatherOk ? "No data yet" : "Needs internet");
+          +    } else {
+          +        lv_label_set_text_fmt(homeTemp, "%d\xC2\xB0""C", weather.temp);
+          +        lv_label_set_text(homeSky, L2Weather::describe(weather.code));
+          +        drawWeatherIcon(homeIcon, weather.code, weather.day);
+          +        lv_obj_update_layout(homeTemp);
+          +        lv_obj_align_to(homeIcon, homeTemp, LV_ALIGN_OUT_LEFT_MID, -6, 0);
+          +
+          +        int rainAt = -1;
+          +        for (int i = first; rainAt < 0 && i < first + count && i < first + 6; i++)
+          +            if (L2Weather::isRain(weather.hour[i].code) || weather.hour[i].rain >= 60)
+          +                rainAt = i;
+          +        char value[40];
+          +        if (rainAt >= 0 && !L2Weather::isRain(weather.code)) {
+          +            char at[8];
+          +            format(at, sizeof(at), weather.hour[rainAt].time);
+          +            snprintf(value, sizeof(value), "%d\xC2\xB0""C, rain %s", weather.temp, at);
+          +        } else {
+          +            snprintf(value, sizeof(value), "%d\xC2\xB0""C, %s", weather.temp, L2Weather::describe(weather.code));
+          +        }
+          +        lv_label_set_text(cardValue[7], value);
+          +    }
+          +
+          +    if (lv_obj_has_flag(weatherPage, LV_OBJ_FLAG_HIDDEN))
+          +        return;
+          +    char clock[8] = "--:--";
+          +    if (clockSet)
+          +        format(clock, sizeof(clock), now);
+          +    lv_label_set_text(weatherClock, clock);
+          +    lv_obj_set_flag(weatherNowIcon, LV_OBJ_FLAG_HIDDEN, !weather.valid);
+          +    const int32_t scrolled = lv_obj_get_scroll_x(weatherStrip);
+          +    lv_obj_clean(weatherStrip);
+          +    if (!weather.valid) {
+          +        for (lv_obj_t *label : weatherNow)
+          +            lv_label_set_text(label, "");
+          +        lv_label_set_text(weatherNow[1], "No data yet");
+          +        lv_label_set_text(weatherFooter, "Connect WiFi or a hotspot");
+          +        return;
+          +    }
+          +    drawWeatherIcon(weatherNowIcon, weather.code, weather.day);
+          +    lv_label_set_text_fmt(weatherNow[0], "%d\xC2\xB0""C", weather.temp);
+          +    lv_label_set_text(weatherNow[1], L2Weather::describe(weather.code));
+          +    lv_label_set_text_fmt(weatherNow[2], "Feels %d\xC2\xB0""C", weather.feels);
+          +    lv_label_set_text_fmt(weatherNow[3], "Humidity %d%%", weather.humidity);
+          +
+          +    for (int i = 0; i < count; i++) {
+          +        const L2Weather::Hour &hour = weather.hour[first + i];
+          +        lv_obj_t *column = weatherBox(weatherStrip, 6 + i * 52, 0, 47, 112, 0x24292f);
+          +        char at[8];
+          +        format(at, sizeof(at), hour.time);
+          +        lv_label_set_text(weatherText(column, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_MID, 0, 7), at);
+          +        lv_obj_t *icon = weatherBox(column, 8, 30, 30, 30, 0x24292f);
+          +        drawWeatherIcon(icon, hour.code, hour.day);
+          +        lv_label_set_text_fmt(weatherText(column, &lv_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 66), "%d\xC2\xB0",
+          +                              hour.temp);
+          +        lv_label_set_text_fmt(weatherText(column, &ui_font_montserrat_14, 0x59b7ff, LV_ALIGN_TOP_MID, 0, 90), "%d%%",
+          +                              hour.rain);
+          +    }
+          +    lv_obj_update_layout(weatherStrip);
+          +    lv_obj_scroll_to_x(weatherStrip, scrolled, LV_ANIM_OFF);
+          +
+          +    char at[8] = "--:--";
+          +    format(at, sizeof(at), weather.updated);
+          +    lv_label_set_text_fmt(weatherFooter, "Updated %s%s - Blue: rain %%", at, weatherOwnPosition ? "" : " (Jakarta)");
+          +}
+          +
           +void TFTView_320x240::createChatTools(void)
           +{
           +    lv_obj_t *parent = lv_obj_get_parent(objects.message_input_area);
@@ -586,6 +1070,7 @@ jobs:
           +            if (THIS->quickPanel && ticks % 20 == 0)
           +                THIS->updateQuickPanel();
           +            if (THIS->homeCards && ++ticks % 20 == 0) {
+          +                THIS->updateWeather();
           +                THIS->updatePages();
           +                THIS->syncUnread();
           +            }
@@ -732,12 +1217,12 @@ jobs:
           +    homeDate = text(homeCards, &ui_font_montserrat_14, 0xb8c0c8);
           +    lv_obj_align(homeDate, LV_ALIGN_TOP_RIGHT, -10, 20);
           +
-          +    const char *const titles[] = {"Chat", "Nodes", "GPS", "Radio", "Music", "More", "WiFi"};
-          +    for (int i = 0; i < 7; i++) {
+          +    const char *const titles[] = {"Chat", "Nodes", "GPS", "Radio", "Music", "More", "WiFi", "Weather"};
+          +    for (int i = 0; i < 8; i++) {
           +        lv_obj_t *card = box(homeCards, 0x24292f);
           +        lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
           +        lv_obj_set_size(card, lv_pct(48), 44);
-          +        const int place = i == 5 ? 6 : i == 6 ? 5 : i; // WiFi is shown before More
+          +        const int place = i == 5 ? 7 : i == 6 ? 5 : i == 7 ? 6 : i; // shown as ... Music, WiFi, Weather, More
           +        lv_obj_align(card, place % 2 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, place % 2 ? -4 : 4, 62 + (place / 2) * 54);
           +        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
           +        // WiFi restarts the device, so it needs a long press
@@ -784,6 +1269,7 @@ jobs:
           +            musicPlayLabel = label;
           +    }
           +
+          +    createWeather();
           +    createQuickPanel();
           +}
           +
@@ -841,6 +1327,8 @@ jobs:
           +        THIS->openMusicPlayer();
           +    else if (card == 5)
           +        lv_obj_add_flag(THIS->homeCards, LV_OBJ_FLAG_HIDDEN);
+          +    else if (card == 7)
+          +        THIS->openWeather();
           +    else // same action as holding the WiFi button of the classic menu
           +        lv_obj_send_event(objects.home_wlan_button, LV_EVENT_LONG_PRESSED, NULL);
           +}
@@ -1296,6 +1784,15 @@ jobs:
           +        if (volumeFile)
           +            volumeFile.close();
           +        savedVolume = l2Mp3Volume(0);
+          +        File placeFile = fileSystem.open("/l2pos.bin", "r");
+          +        int32_t place[2];
+          +        if (placeFile && !weatherOwnPosition && placeFile.read(reinterpret_cast<uint8_t *>(place), sizeof(place)) == sizeof(place)) {
+          +            weatherLat = place[0] * 1e-7;
+          +            weatherLon = place[1] * 1e-7;
+          +            weatherOwnPosition = true;
+          +        }
+          +        if (placeFile)
+          +            placeFile.close();
           +    }
           +    if (savedVolume != l2Mp3Volume(0)) {
           +        File volumeFile = fileSystem.open("/l2volume.bin", "w");
@@ -1426,7 +1923,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +6509,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +6742,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -1434,7 +1931,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +6520,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +6753,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -1442,7 +1939,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +6873,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +7106,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -1456,7 +1953,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +7221,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +7454,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -1482,7 +1979,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +7271,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +7504,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -1490,7 +1987,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,19 +7279,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +7512,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -1520,7 +2017,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +7308,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +7541,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -1541,7 +2038,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +7370,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +7603,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -1556,10 +2053,25 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +7707,10 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +7940,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
+          +        if (lat || lon) {
+          +            // moved by more than about 3 km: remember it and get the forecast for the new place
+          +            if (!weatherOwnPosition || fabs(lat * 1e-7 - weatherLat) > 0.03 || fabs(lon * 1e-7 - weatherLon) > 0.03) {
+          +                weatherLat = lat * 1e-7;
+          +                weatherLon = lon * 1e-7;
+          +                weatherOwnPosition = true;
+          +                weatherTried = 0;
+          +                File file = fileSystem.open("/l2pos.bin", "w");
+          +                if (file) {
+          +                    const int32_t record[2] = {lat, lon};
+          +                    file.write(reinterpret_cast<const uint8_t *>(record), sizeof(record));
+          +                    file.close();
+          +                }
+          +            }
+          +        }
           +        if (lat || lon)
           +            snprintf(gpsText, sizeof(gpsText), "%.4f, %.4f", lat * 1e-7, lon * 1e-7);
           +        else
@@ -1567,7 +2079,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +7754,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +8002,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -1575,7 +2087,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +8234,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +8482,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -1583,12 +2095,14 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +8423,17 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +8671,19 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
           +        if (quickPanel)
           +            lv_obj_add_flag(quickPanel, LV_OBJ_FLAG_HIDDEN);
+          +        if (weatherPage)
+          +            lv_obj_add_flag(weatherPage, LV_OBJ_FLAG_HIDDEN);
                    pendingFocusRestoreOnMainLoad = false;
                    ILOG_DEBUG("showing blank screen");
           +        if (!lockOverlay) {
@@ -1601,7 +2115,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +8442,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +8692,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -1618,7 +2132,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7865,7 +9015,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +9265,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -1627,7 +2141,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +9035,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +9285,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -1636,7 +2150,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7948,14 +9098,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,14 +9348,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -1667,7 +2181,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +9159,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +9409,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -1676,7 +2190,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +9250,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +9500,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -1685,7 +2199,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +9259,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +9509,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -1695,7 +2209,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +9315,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +9565,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -1732,7 +2246,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +9484,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +9734,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
