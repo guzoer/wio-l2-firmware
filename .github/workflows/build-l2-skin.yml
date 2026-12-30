@@ -26,10 +26,10 @@ jobs:
           cat > "$RUNNER_TEMP/mui.patch" <<'MUI_PATCH_END'
           diff --git a/include/comms/L2FileServer.h b/include/comms/L2FileServer.h
           new file mode 100644
-          index 0000000..dcd1a4d
+          index 0000000..846a6e9
           --- /dev/null
           +++ b/include/comms/L2FileServer.h
-          @@ -0,0 +1,51 @@
+          @@ -0,0 +1,77 @@
           +#pragma once
           +// A small web page on the local network to copy files from a phone to the SD card
           +#include <cstdint>
@@ -41,8 +41,9 @@ jobs:
           +
           +struct Status {
           +    bool running = false;
-          +    bool busy = false;   // a file is arriving right now
-          +    bool failed = false; // the last file could not be written
+          +    bool busy = false;   // a file is being transferred right now
+          +    bool sending = false; // the current or last file goes from the card to the phone
+          +    bool failed = false; // the last file did not get through
           +    int files = 0;       // files received completely
           +    uint32_t bytes = 0;  // of the current or last file
           +    uint32_t idle = 0;   // milliseconds since something happened
@@ -74,6 +75,31 @@ jobs:
           +    const bool mp3 = size > 4 && name[size - 4] == '.' && (name[size - 3] | 32) == 'm' && (name[size - 2] | 32) == 'p' &&
           +                     name[size - 1] == '3';
           +    return mp3 ? "/music" : "/uploads";
+          +}
+          +
+          +// whether the web page may show this path: absolute, nothing FAT would read as
+          +// something else, and not the folders that hold the private key
+          +inline bool mayDownload(const std::string &path)
+          +{
+          +    if (path.empty() || path[0] != '/')
+          +        return false;
+          +    size_t from = 1;
+          +    for (int depth = 0; from < path.size(); depth++) {
+          +        size_t to = path.find('/', from);
+          +        if (to == std::string::npos)
+          +            to = path.size();
+          +        std::string part = path.substr(from, to - from);
+          +        // FAT ignores spaces and dots around a name and takes \ for /
+          +        if (part.empty() || part.front() == '.' || part.front() == ' ' || part.back() == '.' || part.back() == ' ' ||
+          +            part.find_first_of("\\:") != std::string::npos)
+          +            return false;
+          +        for (char &c : part)
+          +            c = c >= 'A' && c <= 'Z' ? c + 32 : c;
+          +        if (depth == 0 && (part == "backup" || part == "keys"))
+          +            return false;
+          +        from = to + 1;
+          +    }
+          +    return true;
           +}
           +
           +// false without a WiFi connection; user is "wio", pin receives the password of this session
@@ -301,7 +327,7 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..49c82db 100644
+          index be3a290..8493f8d 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
           @@ -1,4 +1,10 @@
@@ -323,7 +349,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +540,138 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +540,139 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -380,6 +406,7 @@ jobs:
           +    lv_obj_t *sdBar = nullptr;
           +    lv_obj_t *sdEjectTitle = nullptr;
           +    lv_obj_t *sdEjectHint = nullptr;
+          +    lv_obj_t *sdRestore = nullptr; // "really restore?"
           +    lv_obj_t *sdList = nullptr;
           +    lv_obj_t *sdConfirm = nullptr;
           +    lv_obj_t *sdConfirmText = nullptr;
@@ -495,10 +522,10 @@ jobs:
            #define LV_USE_FREETYPE 0
           diff --git a/source/comms/L2FileServer.cpp b/source/comms/L2FileServer.cpp
           new file mode 100644
-          index 0000000..01a20df
+          index 0000000..b85eb7f
           --- /dev/null
           +++ b/source/comms/L2FileServer.cpp
-          @@ -0,0 +1,229 @@
+          @@ -0,0 +1,328 @@
           +#include "comms/L2FileServer.h"
           +
           +#if defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4)
@@ -532,12 +559,13 @@ jobs:
           +bool failed = false;
           +
           +const char page[] =
-          +    "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Wio L2</title>"
+          +    "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Wio L2</title>"
           +    "<body style='font-family:sans-serif;background:#111;color:#eee;padding:20px'><h2>Wio Tracker L2</h2>"
           +    "<p>MP3 files go to /music, other files to /uploads. A file with the same name is replaced.</p>"
           +    "<form method=post action=/upload enctype=multipart/form-data>"
           +    "<p><input type=file name=f multiple required></p>"
-          +    "<p><button style='font-size:18px;padding:10px 24px'>Upload</button></p></form>";
+          +    "<p><button style='font-size:18px;padding:10px 24px'>Upload</button></p></form>"
+          +    "<h3>Download from the card</h3>";
           +
           +void touch()
           +{
@@ -579,6 +607,107 @@ jobs:
           +    lastActivity = millis();
           +}
           +
+          +// text shown in the page
+          +std::string html(const std::string &text)
+          +{
+          +    std::string out;
+          +    for (char c : text)
+          +        if (c == '<')
+          +            out += "&lt;";
+          +        else if (c == '>')
+          +            out += "&gt;";
+          +        else if (c == '&')
+          +            out += "&amp;";
+          +        else
+          +            out += c;
+          +    return out;
+          +}
+          +
+          +// a path as a query value
+          +std::string query(const std::string &text)
+          +{
+          +    static const char hex[] = "0123456789ABCDEF";
+          +    std::string out;
+          +    for (unsigned char c : text)
+          +        if (isalnum(c) || c == '/' || c == '.' || c == '-' || c == '_')
+          +            out += c;
+          +        else
+          +            out += std::string("%") + hex[c >> 4] + hex[c & 15];
+          +    return out;
+          +}
+          +
+          +// the upload form and the files of one folder
+          +void browse()
+          +{
+          +    touch();
+          +    if (!allowed())
+          +        return server->requestAuthentication();
+          +    std::string folder = server->hasArg("d") ? server->arg("d").c_str() : "/";
+          +    if (!mayDownload(folder))
+          +        folder = "/";
+          +    std::vector<std::pair<std::string, bool>> entries;
+          +    card->list(folder.c_str(), [&](const char *name, bool isDir) {
+          +        if (entries.size() < 200)
+          +            entries.emplace_back(name, isDir);
+          +    });
+          +
+          +    std::string body = page;
+          +    body += "<p><b>" + html(folder) + "</b></p>";
+          +    if (folder != "/") {
+          +        const size_t slash = folder.find_last_of('/');
+          +        body += "<p><a style='color:#6ea' href='/?d=" + query(slash ? folder.substr(0, slash) : "/") + "'>.. back</a></p>";
+          +    }
+          +    for (const auto &entry : entries) {
+          +        const std::string path = (folder == "/" ? "" : folder) + "/" + entry.first;
+          +        if (!mayDownload(path) || entry.first == "System Volume Information")
+          +            continue;
+          +        body += "<p><a style='color:#6ea' href='" + std::string(entry.second ? "/?d=" : "/get?p=") + query(path) + "'>" +
+          +                html(entry.first) + (entry.second ? "/" : "") + "</a></p>";
+          +    }
+          +    server->send(200, "text/html", body.c_str());
+          +}
+          +
+          +void download()
+          +{
+          +    touch();
+          +    if (!allowed())
+          +        return server->requestAuthentication();
+          +    const std::string source = server->arg("p").c_str();
+          +    std::unique_ptr<IFile> input = mayDownload(source) ? card->open(source.c_str(), OpenMode::Read) : nullptr;
+          +    if (!input)
+          +        return server->send(404, "text/plain", "Not found");
+          +
+          +    const std::string name = safeName(source);
+          +    const uint64_t size = input->size();
+          +    {
+          +        std::lock_guard<std::mutex> guard(lock);
+          +        current.busy = true;
+          +        current.sending = true;
+          +        current.bytes = 0;
+          +        snprintf(current.name, sizeof(current.name), "%s", name.c_str());
+          +    }
+          +    server->sendHeader("Content-Disposition", ("attachment; filename=\"" + name + "\"").c_str());
+          +    server->setContentLength(size);
+          +    server->send(200, "application/octet-stream", "");
+          +
+          +    std::vector<uint8_t> chunk(c_chunk);
+          +    uint64_t sent = 0;
+          +    while (sent < size && !stopping && server->client().connected()) {
+          +        const int32_t length = input->read(chunk.data(), chunk.size());
+          +        if (length <= 0)
+          +            break;
+          +        if (server->client().write(chunk.data(), length) != static_cast<size_t>(length))
+          +            break;
+          +        sent += length;
+          +        std::lock_guard<std::mutex> guard(lock);
+          +        current.bytes = sent;
+          +        lastActivity = millis();
+          +    }
+          +    if (sent < size) // the phone must not take a part for the whole file
+          +        server->client().stop();
+          +    finish(sent == size);
+          +}
+          +
           +void receive()
           +{
           +    HTTPUpload &upload = server->upload();
@@ -601,6 +730,7 @@ jobs:
           +        {
           +            std::lock_guard<std::mutex> guard(lock);
           +            current.busy = file != nullptr;
+          +            current.sending = false;
           +            current.bytes = 0;
           +            snprintf(current.name, sizeof(current.name), "%s", name.c_str());
           +        }
@@ -665,12 +795,8 @@ jobs:
           +        lastActivity = millis();
           +    }
           +    server = new WebServer(80);
-          +    server->on("/", HTTP_GET, []() {
-          +        touch();
-          +        if (!allowed())
-          +            return server->requestAuthentication();
-          +        server->send(200, "text/html", page);
-          +    });
+          +    server->on("/", HTTP_GET, browse);
+          +    server->on("/get", HTTP_GET, download);
           +    server->on(
           +        "/upload", HTTP_POST,
           +        []() {
@@ -826,7 +952,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..82cbaa6 100644
+          index e67738a..1ec65c8 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -95,6 +95,10 @@ static void normalizeShortName4(char out[5], const char *text)
@@ -957,7 +1083,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +473,20 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +473,21 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
@@ -973,12 +1099,13 @@ jobs:
           +void l2Mp3Toggle();
           +bool l2Mp3IsPlaying();
           +int l2Mp3Volume(int delta);
+          +bool l2Mp3TakeRejected();
           +}
           +
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1208,6 +1336,7 @@ void TFTView_320x240::apply_hotfix(void)
+          @@ -1208,6 +1337,7 @@ void TFTView_320x240::apply_hotfix(void)
                    }
                }
            
@@ -986,7 +1113,7 @@ jobs:
                NavigationPanelLayout::configure(objects.button_panel,
                                                 {objects.home_button, objects.nodes_button, objects.groups_button, objects.messages_button,
                                                  objects.map_button, objects.settings_button},
-          @@ -1502,6 +1631,11 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1632,11 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
@@ -998,7 +1125,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -2839,35 +2973,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
+          @@ -2839,35 +2974,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
                    lv_obj_t *kb = lv_event_get_target_obj(e);
                    uint32_t btn_id = lv_keyboard_get_selected_button(kb);
            
@@ -1036,7 +1163,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3943,1564 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3944,1598 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -1388,26 +1515,26 @@ jobs:
           +    }
           +
           +    // overview
-          +    lv_obj_t *capacity = weatherBox(sdViews[sdOverview], 8, 2, 304, 78, 0x24292f);
-          +    sdCapacity = weatherText(capacity, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 9);
+          +    lv_obj_t *capacity = weatherBox(sdViews[sdOverview], 8, 0, 304, 60, 0x24292f);
+          +    sdCapacity = weatherText(capacity, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 6);
           +    sdBar = lv_bar_create(capacity);
-          +    lv_obj_set_pos(sdBar, 12, 37);
+          +    lv_obj_set_pos(sdBar, 12, 29);
           +    lv_obj_set_size(sdBar, 280, 8);
           +    lv_obj_set_style_bg_color(sdBar, lv_color_hex(0x3a424c), LV_PART_MAIN);
           +    lv_obj_set_style_bg_opa(sdBar, LV_OPA_COVER, LV_PART_MAIN);
           +    lv_obj_set_style_bg_color(sdBar, lv_color_hex(0x67ea94), LV_PART_INDICATOR);
-          +    sdUsage = weatherText(capacity, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 53);
+          +    sdUsage = weatherText(capacity, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 40);
           +
-          +    static const char *const titles[] = {"Files", "WiFi transfer", "Back up", "Eject"};
-          +    static const char *const hints[] = {"Browse", "Add music", "Settings and keys", "Safe to remove"};
-          +    for (int i = 0; i < 4; i++) {
-          +        lv_obj_t *tile = weatherBox(sdViews[sdOverview], 8 + i % 2 * 156, 86 + i / 2 * 58, 148, 52, 0x24292f);
+          +    static const char *const titles[] = {"Files", "WiFi transfer", "Back up", "Restore", "Eject"};
+          +    static const char *const hints[] = {"Browse", "Send and receive", "Settings and keys", "From the card", "Safe to remove"};
+          +    for (int i = 0; i < 5; i++) {
+          +        lv_obj_t *tile = weatherBox(sdViews[sdOverview], 8 + i % 2 * 156, 65 + i / 2 * 46, i == 4 ? 304 : 148, 42, 0x24292f);
           +        lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
-          +        lv_obj_t *title = weatherText(tile, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 7);
-          +        lv_obj_t *hint = weatherText(tile, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 29);
+          +        lv_obj_t *title = weatherText(tile, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 3);
+          +        lv_obj_t *hint = weatherText(tile, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 23);
           +        lv_label_set_text(title, titles[i]);
           +        lv_label_set_text(hint, hints[i]);
-          +        if (i == 3) {
+          +        if (i == 4) {
           +            sdEjectTitle = title;
           +            sdEjectHint = hint;
           +        }
@@ -1415,7 +1542,7 @@ jobs:
           +            tile,
           +            [](lv_event_t *e) {
           +                const int tile = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
-          +                if (tile == 3 && !THIS->cardDetected) { // "Mount"
+          +                if (tile == 4 && !THIS->cardDetected) { // "Mount"
           +                    THIS->sdEjected = false;
           +                    THIS->updateSDCard();
           +                    THIS->showSdOverview();
@@ -1429,6 +1556,11 @@ jobs:
           +                    THIS->sdTransferStart();
           +                } else if (tile == 2) {
           +                    THIS->fullConfigBackup(false);
+          +                } else if (tile == 3) {
+          +                    if (THIS->storage->exists("/backup/config.bin"))
+          +                        lv_obj_remove_flag(THIS->sdRestore, LV_OBJ_FLAG_HIDDEN);
+          +                    else
+          +                        THIS->showToast("No backup on the card");
           +                } else {
           +                    // give the player a moment to close its file
           +                    THIS->sdStopMusic();
@@ -1444,6 +1576,25 @@ jobs:
           +                }
           +            },
           +            LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+          +    }
+          +
+          +    sdRestore = weatherBox(sdViews[sdOverview], 8, 62, 304, 128, 0x3a424c);
+          +    lv_obj_add_flag(sdRestore, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE));
+          +    lv_label_set_text(weatherText(sdRestore, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 12),
+          +                      "Replace all settings, channels and\nkeys with the backup on the card?\nThe device restarts.");
+          +    for (int i = 0; i < 2; i++) {
+          +        lv_obj_t *button = weatherBox(sdRestore, 12 + i * 144, 78, 136, 38, i ? 0x24292f : 0x8b2f2a);
+          +        lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_label_set_text(weatherText(button, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_CENTER, 0, 0),
+          +                          i ? "Cancel" : "Restore");
+          +        lv_obj_add_event_cb(
+          +            button,
+          +            [](lv_event_t *e) {
+          +                lv_obj_add_flag(THIS->sdRestore, LV_OBJ_FLAG_HIDDEN);
+          +                if (lv_event_get_user_data(e) == nullptr)
+          +                    THIS->fullConfigBackup(true);
+          +            },
+          +            LV_EVENT_CLICKED, i ? THIS : nullptr);
           +    }
           +
           +    // files
@@ -1486,7 +1637,7 @@ jobs:
           +    sdUrl = weatherText(info, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_TOP_MID, 0, 32);
           +    sdPin = weatherText(info, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 66);
           +    lv_label_set_text(weatherText(info, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_MID, 0, 89),
-          +                      "MP3 goes to /music");
+          +                      "Send MP3s or download files");
           +    sdStatus = weatherText(sdViews[sdTransfer], &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_MID, 0, 122);
           +    lv_obj_set_width(sdStatus, 304);
           +    lv_obj_set_style_text_align(sdStatus, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
@@ -1519,6 +1670,7 @@ jobs:
           +    for (int i = 0; i < 3; i++)
           +        lv_obj_set_flag(sdViews[i], LV_OBJ_FLAG_HIDDEN, i != view);
           +    lv_obj_add_flag(sdConfirm, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_add_flag(sdRestore, LV_OBJ_FLAG_HIDDEN);
           +    char clock[8] = "";
           +    const time_t now = actTime;
           +    if (VALID_TIME(now))
@@ -1673,6 +1825,15 @@ jobs:
           +
           +void TFTView_320x240::updateSd(void)
           +{
+          +    if (l2Mp3TakeRejected())
+          +        showToast("Skipped: not a playable MP3");
+          +    // after a restart without power cycle the card may need another try
+          +    if ((sdSeconds == 5 || sdSeconds == 15) && !sdEjected && !l2Mp3IsPlaying() &&
+          +        (!cardDetected || !storage->list("/", [](const char *, bool) {}))) {
+          +        updateSDCard();
+          +        sdSeconds++;
+          +        showSdCardValue();
+          +    }
           +    if (sdSeconds++ % 30 == 0)
           +        showSdCardValue();
           +    if (sdView != sdTransfer)
@@ -1687,11 +1848,11 @@ jobs:
           +        showToast("WiFi transfer stopped");
           +        showSdCardValue();
           +    } else if (status.busy) {
-          +        lv_label_set_text_fmt(sdStatus, "Receiving %s\n%s", status.name, size);
+          +        lv_label_set_text_fmt(sdStatus, "%s %s\n%s", status.sending ? "Sending" : "Receiving", status.name, size);
           +    } else if (status.failed) {
           +        lv_label_set_text_fmt(sdStatus, "Failed: %s", status.name);
           +    } else if (status.files) {
-          +        lv_label_set_text_fmt(sdStatus, "Received %d file(s)\nLast: %s", status.files, status.name);
+          +        lv_label_set_text_fmt(sdStatus, "Transferred %d file(s)\nLast: %s", status.files, status.name);
           +    }
           +}
           +
@@ -2601,7 +2762,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +7090,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +7125,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -2609,7 +2770,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +7101,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +7136,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -2617,7 +2778,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +7454,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +7489,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -2631,7 +2792,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +7802,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +7837,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -2657,7 +2818,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +7852,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +7887,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -2665,7 +2826,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,19 +7860,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +7895,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -2695,7 +2856,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +7889,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +7924,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -2716,7 +2877,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +7951,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +7986,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -2731,7 +2892,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +8288,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +8323,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -2757,7 +2918,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +8350,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +8385,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -2765,7 +2926,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +8830,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +8865,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -2773,7 +2934,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +9019,21 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +9054,21 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -2795,7 +2956,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +9042,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +9077,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -2812,7 +2973,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7865,7 +9615,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +9650,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -2821,7 +2982,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +9635,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +9670,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -2830,7 +2991,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7948,14 +9698,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,14 +9733,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -2861,7 +3022,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +9759,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +9794,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -2870,7 +3031,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +9850,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +9885,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -2879,7 +3040,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +9859,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +9894,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -2889,7 +3050,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +9915,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +9950,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -2926,7 +3087,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +10084,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +10119,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -3181,7 +3342,7 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/mp3.patch" <<'MP3_PATCH_END'
           diff --git a/src/AudioThread.h b/src/AudioThread.h
-          index 6ae2b50..1386cd3 100644
+          index 6ae2b50..0ac985f 100644
           --- a/src/AudioThread.h
           +++ b/src/AudioThread.h
           @@ -15,6 +15,13 @@
@@ -3256,7 +3417,7 @@ jobs:
                    // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
                    //     i2sRtttl->loop();
                    // }
-          @@ -102,6 +138,71 @@ class AudioThread : public concurrency::OSThread
+          @@ -102,6 +138,83 @@ class AudioThread : public concurrency::OSThread
                }
            
              private:
@@ -3271,7 +3432,15 @@ jobs:
           +            l2Mp3Stop();
           +            return;
           +        }
-          +        source->seek(mp3Position, SEEK_SET);
+          +        const long start = source->audioStart();
+          +        if (start < 0) { // not an MP3 file or damaged: go on with the next one
+          +            if (l2Mp3Reject()) {
+          +                l2Mp3TakeChanged();
+          +                mp3Position = 0;
+          +            }
+          +            return;
+          +        }
+          +        source->seek(mp3Position > (uint32_t)start ? mp3Position : start, SEEK_SET);
           +        setCPUFast(true);
           +        ampEnable(true);
           +        std::unique_ptr<L2Mp3Decoder> decoder(new L2Mp3Decoder());
@@ -3283,6 +3452,7 @@ jobs:
           +        }
           +        audioOut->SetGain(l2Mp3Gain());
           +        playLeadIn();
+          +        l2Mp3Accept();
           +        xSemaphoreTake(mp3Lock, portMAX_DELAY);
           +        mp3File = std::move(source);
           +        mp3 = std::move(decoder);
@@ -3310,8 +3480,11 @@ jobs:
           +        AudioThread *self = static_cast<AudioThread *>(arg);
           +        for (;;) {
           +            xSemaphoreTake(self->mp3Lock, portMAX_DELAY);
-          +            if (self->mp3 && !self->mp3Done && !self->mp3->loop())
-          +                self->mp3Done = true;
+          +            if (self->mp3 && !self->mp3Done) {
+          +                self->mp3File->allow(128 * 1024);
+          +                if (!self->mp3->loop())
+          +                    self->mp3Done = true;
+          +            }
           +            const bool active = self->mp3 != nullptr;
           +            xSemaphoreGive(self->mp3Lock);
           +            vTaskDelay(active ? 1 : pdMS_TO_TICKS(50));
@@ -3330,10 +3503,10 @@ jobs:
                static void ampEnable(bool on)
           diff --git a/src/L2Mp3.cpp b/src/L2Mp3.cpp
           new file mode 100644
-          index 0000000..67eb590
+          index 0000000..543367e
           --- /dev/null
           +++ b/src/L2Mp3.cpp
-          @@ -0,0 +1,131 @@
+          @@ -0,0 +1,159 @@
           +// Playlist and controls of the MP3 player, shared between the screen UI and AudioThread
           +#include "L2Mp3.h"
           +#include <algorithm>
@@ -3353,6 +3526,8 @@ jobs:
           +bool wanted = false;
           +bool changed = false;
           +volatile int volume = 5; // 1..10
+          +int rejected = 0;          // unplayable files in a row
+          +volatile bool warn = false; // the screen has not told about the last one yet
           +
           +void step(int delta) // caller holds the lock
           +{
@@ -3461,16 +3636,42 @@ jobs:
           +    wanted = false;
           +}
           +
+          +// the current file cannot be played; true if there is another one to try
+          +bool l2Mp3Reject()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    warn = true;
+          +    if (++rejected >= (int)tracks.size()) {
+          +        rejected = 0;
+          +        wanted = false;
+          +        return false;
+          +    }
+          +    step(1);
+          +    return true;
+          +}
+          +
+          +void l2Mp3Accept()
+          +{
+          +    rejected = 0;
+          +}
+          +
+          +extern "C" bool l2Mp3TakeRejected()
+          +{
+          +    const bool result = warn;
+          +    warn = false;
+          +    return result;
+          +}
+          +
           +float l2Mp3Gain()
           +{
           +    return volume * 0.032f; // level 5 is a little quieter than the notification sound
           +}
           diff --git a/src/L2Mp3.h b/src/L2Mp3.h
           new file mode 100644
-          index 0000000..6d96634
+          index 0000000..35a156a
           --- /dev/null
           +++ b/src/L2Mp3.h
-          @@ -0,0 +1,10 @@
+          @@ -0,0 +1,12 @@
           +#pragma once
           +#include <string>
           +
@@ -3480,7 +3681,71 @@ jobs:
           +std::string l2Mp3Path();
           +void l2Mp3Next();
           +void l2Mp3Stop();
+          +bool l2Mp3Reject(); // skip a file that is not playable
+          +void l2Mp3Accept();
           +float l2Mp3Gain();
+          diff --git a/src/L2Mp3Check.h b/src/L2Mp3Check.h
+          new file mode 100644
+          index 0000000..af509eb
+          --- /dev/null
+          +++ b/src/L2Mp3Check.h
+          @@ -0,0 +1,56 @@
+          +#pragma once
+          +// Finds the first real MP3 frame of a file, so that the decoder is never fed something else
+          +#include <stdint.h>
+          +#include <stdio.h>
+          +#include <string.h>
+          +
+          +// length of the MPEG layer III frame starting with this header, 0 if it is not one
+          +inline uint32_t l2Mp3FrameLength(const uint8_t *h)
+          +{
+          +    if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0)
+          +        return 0;
+          +    const int version = (h[1] >> 3) & 3; // 0: 2.5, 2: 2, 3: 1
+          +    const int layer = (h[1] >> 1) & 3;   // 1: layer III
+          +    const int bitrate = h[2] >> 4;
+          +    const int rate = (h[2] >> 2) & 3;
+          +    if (version == 1 || layer != 1 || bitrate == 0 || bitrate == 15 || rate == 3)
+          +        return 0;
+          +    static const uint16_t kbps1[] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320};
+          +    static const uint16_t kbps2[] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160};
+          +    static const uint32_t hz[] = {44100, 48000, 32000};
+          +    const uint32_t samples = hz[rate] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
+          +    const uint32_t bits = (version == 3 ? kbps1 : kbps2)[bitrate] * 1000;
+          +    return (version == 3 ? 144 : 72) * bits / samples + ((h[2] >> 1) & 1);
+          +}
+          +
+          +// position of the audio behind the tags and cover picture, -1 if there is none
+          +inline long l2Mp3AudioStart(FILE *file)
+          +{
+          +    uint8_t tag[10];
+          +    long start = 0;
+          +    if (fseek(file, 0, SEEK_SET) == 0 && fread(tag, 1, 10, file) == 10 && memcmp(tag, "ID3", 3) == 0)
+          +        start = 10 + ((long)(tag[6] & 0x7F) << 21 | (tag[7] & 0x7F) << 14 | (tag[8] & 0x7F) << 7 | (tag[9] & 0x7F)) +
+          +                ((tag[5] & 0x10) ? 10 : 0);
+          +
+          +    uint8_t buffer[512];
+          +    for (long at = start; at < start + 32 * 1024; at += sizeof(buffer) - 3) {
+          +        if (fseek(file, at, SEEK_SET) != 0)
+          +            break;
+          +        const size_t length = fread(buffer, 1, sizeof(buffer), file);
+          +        if (length < 4)
+          +            break;
+          +        for (size_t i = 0; i + 4 <= length; i++) {
+          +            const uint32_t frame = l2Mp3FrameLength(buffer + i);
+          +            if (!frame)
+          +                continue;
+          +            // a second header of the same kind must follow
+          +            uint8_t next[4];
+          +            if (fseek(file, at + i + frame, SEEK_SET) == 0 && fread(next, 1, 4, file) == 4 && l2Mp3FrameLength(next) &&
+          +                (next[1] & 0xFE) == (buffer[i + 1] & 0xFE) && (next[2] & 0x0C) == (buffer[i + 2] & 0x0C))
+          +                return at + i;
+          +        }
+          +        if (length < sizeof(buffer))
+          +            break;
+          +    }
+          +    return -1;
+          +}
           diff --git a/src/L2Mp3Decoder.cpp b/src/L2Mp3Decoder.cpp
           new file mode 100644
           index 0000000..eaaadba
@@ -3538,11 +3803,12 @@ jobs:
           +};
           diff --git a/src/L2Mp3Source.h b/src/L2Mp3Source.h
           new file mode 100644
-          index 0000000..3f87131
+          index 0000000..4277540
           --- /dev/null
           +++ b/src/L2Mp3Source.h
-          @@ -0,0 +1,40 @@
+          @@ -0,0 +1,54 @@
           +#pragma once
+          +#include "L2Mp3Check.h"
           +#include <AudioFileSource.h>
           +#include <stdio.h>
           +
@@ -3557,7 +3823,19 @@ jobs:
           +        file = fopen(path, "rb");
           +        return file != nullptr;
           +    }
-          +    uint32_t read(void *data, uint32_t len) override { return file ? fread(data, 1, len, file) : 0; }
+          +    uint32_t read(void *data, uint32_t len) override
+          +    {
+          +        if (!file)
+          +            return 0;
+          +        // end the track rather than search through damaged data without ever returning
+          +        if (len > budget)
+          +            len = budget;
+          +        budget -= len;
+          +        return fread(data, 1, len, file);
+          +    }
+          +    // bytes that may be read until the next call of this
+          +    void allow(uint32_t bytes) { budget = bytes; }
+          +    long audioStart() { return file ? l2Mp3AudioStart(file) : -1; }
           +    bool seek(int32_t pos, int dir) override { return file && fseek(file, pos, dir) == 0; }
           +    bool close() override
           +    {
@@ -3581,6 +3859,7 @@ jobs:
           +
           +  private:
           +    FILE *file = nullptr;
+          +    uint32_t budget = 128 * 1024;
           +};
           diff --git a/src/mesh/NodeDB.cpp b/src/mesh/NodeDB.cpp
           index 4c6a887..50f1376 100644
