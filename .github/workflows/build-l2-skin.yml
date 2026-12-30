@@ -24,6 +24,63 @@ jobs:
           git clone https://github.com/meshtastic/device-ui "$UI"
           git -C "$UI" checkout "$COMMIT"
           cat > "$RUNNER_TEMP/mui.patch" <<'MUI_PATCH_END'
+          diff --git a/include/comms/L2FileServer.h b/include/comms/L2FileServer.h
+          new file mode 100644
+          index 0000000..dcd1a4d
+          --- /dev/null
+          +++ b/include/comms/L2FileServer.h
+          @@ -0,0 +1,51 @@
+          +#pragma once
+          +// A small web page on the local network to copy files from a phone to the SD card
+          +#include <cstdint>
+          +#include <string>
+          +
+          +class IStorage;
+          +
+          +namespace l2files {
+          +
+          +struct Status {
+          +    bool running = false;
+          +    bool busy = false;   // a file is arriving right now
+          +    bool failed = false; // the last file could not be written
+          +    int files = 0;       // files received completely
+          +    uint32_t bytes = 0;  // of the current or last file
+          +    uint32_t idle = 0;   // milliseconds since something happened
+          +    char name[48] = {};
+          +};
+          +
+          +// only letters that FAT accepts, no directories, no hidden files
+          +inline std::string safeName(const std::string &given)
+          +{
+          +    const size_t slash = given.find_last_of("/\\");
+          +    std::string name = slash == std::string::npos ? given : given.substr(slash + 1);
+          +    for (char &c : name)
+          +        if (c < 32 || c > 126 || std::string("*?\"<>|:").find(c) != std::string::npos)
+          +            c = '_';
+          +    while (!name.empty() && (name[0] == '.' || name[0] == ' '))
+          +        name.erase(0, 1);
+          +    if (name.size() > 80) { // keep the extension
+          +        const size_t dot = name.find_last_of('.');
+          +        const std::string extension = dot != std::string::npos && name.size() - dot <= 8 ? name.substr(dot) : "";
+          +        name = name.substr(0, 80 - extension.size()) + extension;
+          +    }
+          +    return name;
+          +}
+          +
+          +// MP3 files are put where the player looks for them
+          +inline const char *folderFor(const std::string &name)
+          +{
+          +    const size_t size = name.size();
+          +    const bool mp3 = size > 4 && name[size - 4] == '.' && (name[size - 3] | 32) == 'm' && (name[size - 2] | 32) == 'p' &&
+          +                     name[size - 1] == '3';
+          +    return mp3 ? "/music" : "/uploads";
+          +}
+          +
+          +// false without a WiFi connection; user is "wio", pin receives the password of this session
+          +bool start(IStorage *storage, std::string &url, std::string &pin);
+          +void stop(); // returns at once, running turns false when the server is gone
+          +Status status();
+          +} // namespace l2files
           diff --git a/include/comms/L2Weather.h b/include/comms/L2Weather.h
           new file mode 100644
           index 0000000..4a53392
@@ -244,17 +301,21 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..d8f09bf 100644
+          index be3a290..49c82db 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -1,4 +1,6 @@
+          @@ -1,4 +1,10 @@
            #pragma once
+          +#include "comms/L2FileServer.h"
           +#include "comms/L2Weather.h"
+          +#include <string>
+          +#include <utility>
+          +#include <vector>
           +#include <map>
            #include "graphics/common/ChatHistory.h"
            
            #include "graphics/common/MeshtasticView.h"
-          @@ -119,6 +121,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -119,6 +125,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                void blankScreen(bool enable) override;
                void screenSaving(bool enabled) override;
                bool isScreenLocked(void) override;
@@ -262,7 +323,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +536,104 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +540,138 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -290,7 +351,41 @@ jobs:
           +    lv_obj_t *homeCards = nullptr;
           +    lv_obj_t *homeClock = nullptr;
           +    lv_obj_t *homeDate = nullptr;
-          +    lv_obj_t *cardValue[8] = {};
+          +    lv_obj_t *cardValue[9] = {};
+          +
+          +    // SD card: its Home card and a page with capacity, files, WiFi transfer, backup and eject
+          +    enum SdView { sdOverview, sdFiles, sdTransfer };
+          +    void createSdPage(void);
+          +    void openSdPage(void);
+          +    void showSdView(SdView view);
+          +    void showSdOverview(void);
+          +    void showSdFiles(void);
+          +    void sdBack(void);
+          +    void sdTransferStart(void);
+          +    void updateSd(void); // once a second
+          +    void showSdCardValue(void);
+          +    void sdStopMusic(void);
+          +    SdView sdView = sdOverview;
+          +    std::string sdPath = "/";
+          +    std::vector<std::pair<std::string, bool>> sdEntries; // name, is a folder
+          +    int sdSelected = -1;
+          +    uint32_t sdSeconds = 0;
+          +    bool sdEjected = false; // do not mount again until asked to
+          +    lv_obj_t *sdPage = nullptr;
+          +    lv_obj_t *sdViews[3]{};
+          +    lv_obj_t *sdTitle = nullptr;
+          +    lv_obj_t *sdClock = nullptr;
+          +    lv_obj_t *sdCapacity = nullptr;
+          +    lv_obj_t *sdUsage = nullptr;
+          +    lv_obj_t *sdBar = nullptr;
+          +    lv_obj_t *sdEjectTitle = nullptr;
+          +    lv_obj_t *sdEjectHint = nullptr;
+          +    lv_obj_t *sdList = nullptr;
+          +    lv_obj_t *sdConfirm = nullptr;
+          +    lv_obj_t *sdConfirmText = nullptr;
+          +    lv_obj_t *sdUrl = nullptr;
+          +    lv_obj_t *sdPin = nullptr;
+          +    lv_obj_t *sdStatus = nullptr;
           +
           +    // weather: under the date, its Home card and a page with the next hours
           +    void createWeather(void);
@@ -398,6 +493,241 @@ jobs:
            
            /** FreeType */
            #define LV_USE_FREETYPE 0
+          diff --git a/source/comms/L2FileServer.cpp b/source/comms/L2FileServer.cpp
+          new file mode 100644
+          index 0000000..01a20df
+          --- /dev/null
+          +++ b/source/comms/L2FileServer.cpp
+          @@ -0,0 +1,229 @@
+          +#include "comms/L2FileServer.h"
+          +
+          +#if defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32P4)
+          +
+          +#include "storage/IStorage.h"
+          +#include <Arduino.h>
+          +#include <WebServer.h>
+          +#include <WiFi.h>
+          +#include <atomic>
+          +#include <esp_random.h>
+          +#include <memory>
+          +#include <mutex>
+          +#include <vector>
+          +
+          +namespace l2files {
+          +namespace {
+          +constexpr size_t c_chunk = 8192; // the card is slow with small writes
+          +
+          +std::atomic<bool> running{false};
+          +std::atomic<bool> stopping{false};
+          +std::mutex lock; // guards current
+          +Status current;
+          +uint32_t lastActivity = 0;
+          +
+          +IStorage *card = nullptr;
+          +char password[8];
+          +WebServer *server = nullptr;
+          +std::unique_ptr<IFile> file;
+          +std::string path;
+          +std::vector<uint8_t> buffer;
+          +bool failed = false;
+          +
+          +const char page[] =
+          +    "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Wio L2</title>"
+          +    "<body style='font-family:sans-serif;background:#111;color:#eee;padding:20px'><h2>Wio Tracker L2</h2>"
+          +    "<p>MP3 files go to /music, other files to /uploads. A file with the same name is replaced.</p>"
+          +    "<form method=post action=/upload enctype=multipart/form-data>"
+          +    "<p><input type=file name=f multiple required></p>"
+          +    "<p><button style='font-size:18px;padding:10px 24px'>Upload</button></p></form>";
+          +
+          +void touch()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    lastActivity = millis();
+          +}
+          +
+          +bool allowed()
+          +{
+          +    return server->authenticate("wio", password);
+          +}
+          +
+          +bool flush()
+          +{
+          +    if (buffer.empty())
+          +        return true;
+          +    const bool ok = file && file->write(buffer.data(), buffer.size()) == (int32_t)buffer.size();
+          +    buffer.clear();
+          +    return ok;
+          +}
+          +
+          +// drop what has been written of a file that did not arrive completely
+          +void discard()
+          +{
+          +    if (file) {
+          +        file.reset();
+          +        card->remove(path.c_str());
+          +    }
+          +    buffer.clear();
+          +}
+          +
+          +void finish(bool ok)
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    current.busy = false;
+          +    current.failed = !ok;
+          +    if (ok)
+          +        current.files++;
+          +    lastActivity = millis();
+          +}
+          +
+          +void receive()
+          +{
+          +    HTTPUpload &upload = server->upload();
+          +    if (stopping) {
+          +        discard();
+          +        server->client().stop();
+          +        return;
+          +    }
+          +    if (upload.status == UPLOAD_FILE_START) {
+          +        discard();
+          +        // this is called before the handler of the request, so the password is checked here as well
+          +        const std::string name = safeName(upload.filename.c_str());
+          +        if (!allowed() || name.empty())
+          +            return;
+          +        const char *folder = folderFor(name);
+          +        path = std::string(folder) + "/" + name;
+          +        card->mkdir(folder);
+          +        file = card->open(path.c_str(), OpenMode::Write);
+          +        buffer.reserve(c_chunk + HTTP_UPLOAD_BUFLEN);
+          +        {
+          +            std::lock_guard<std::mutex> guard(lock);
+          +            current.busy = file != nullptr;
+          +            current.bytes = 0;
+          +            snprintf(current.name, sizeof(current.name), "%s", name.c_str());
+          +        }
+          +        if (!file) {
+          +            failed = true;
+          +            finish(false);
+          +        }
+          +    } else if (upload.status == UPLOAD_FILE_WRITE && file) {
+          +        buffer.insert(buffer.end(), upload.buf, upload.buf + upload.currentSize);
+          +        if (buffer.size() >= c_chunk && !flush()) { // card full or gone
+          +            discard();
+          +            failed = true;
+          +            finish(false);
+          +            return;
+          +        }
+          +        std::lock_guard<std::mutex> guard(lock);
+          +        current.bytes += upload.currentSize;
+          +        lastActivity = millis();
+          +    } else if (upload.status == UPLOAD_FILE_END && file) {
+          +        if (flush()) {
+          +            file.reset();
+          +            finish(true);
+          +        } else {
+          +            discard();
+          +            failed = true;
+          +            finish(false);
+          +        }
+          +    } else if (upload.status == UPLOAD_FILE_ABORTED && file) {
+          +        discard();
+          +        failed = true;
+          +        finish(false);
+          +    }
+          +}
+          +
+          +void serve(void *)
+          +{
+          +    while (!stopping && WiFi.status() == WL_CONNECTED) {
+          +        server->handleClient();
+          +        vTaskDelay(pdMS_TO_TICKS(2));
+          +    }
+          +    discard();
+          +    server->stop();
+          +    delete server;
+          +    server = nullptr;
+          +    std::vector<uint8_t>().swap(buffer);
+          +    running = false;
+          +    vTaskDelete(NULL);
+          +}
+          +} // namespace
+          +
+          +bool start(IStorage *storage, std::string &url, std::string &pin)
+          +{
+          +    if (running || !storage || WiFi.status() != WL_CONNECTED)
+          +        return false;
+          +    card = storage;
+          +    snprintf(password, sizeof(password), "%06u", (unsigned)(esp_random() % 1000000));
+          +    stopping = false;
+          +    failed = false;
+          +    {
+          +        std::lock_guard<std::mutex> guard(lock);
+          +        current = Status();
+          +        lastActivity = millis();
+          +    }
+          +    server = new WebServer(80);
+          +    server->on("/", HTTP_GET, []() {
+          +        touch();
+          +        if (!allowed())
+          +            return server->requestAuthentication();
+          +        server->send(200, "text/html", page);
+          +    });
+          +    server->on(
+          +        "/upload", HTTP_POST,
+          +        []() {
+          +            if (!allowed())
+          +                return server->requestAuthentication();
+          +            const bool error = failed;
+          +            failed = false;
+          +            server->send(error ? 500 : 200, "text/html",
+          +                         error ? "<meta name=viewport content='width=device-width'><p>Upload failed (card full?)</p>"
+          +                                 "<a href=/>Back</a>"
+          +                               : "<meta name=viewport content='width=device-width'><p>Saved.</p><a href=/>Send more</a>");
+          +        },
+          +        receive);
+          +    server->begin();
+          +    running = true;
+          +    if (xTaskCreate(serve, "l2files", 8192, NULL, 1, NULL) != pdPASS) {
+          +        server->stop();
+          +        delete server;
+          +        server = nullptr;
+          +        running = false;
+          +        return false;
+          +    }
+          +    url = std::string("http://") + WiFi.localIP().toString().c_str();
+          +    pin = password;
+          +    return true;
+          +}
+          +
+          +void stop()
+          +{
+          +    stopping = true;
+          +}
+          +
+          +Status status()
+          +{
+          +    std::lock_guard<std::mutex> guard(lock);
+          +    Status result = current;
+          +    result.running = running;
+          +    result.idle = millis() - lastActivity;
+          +    return result;
+          +}
+          +} // namespace l2files
+          +
+          +#else
+          +
+          +namespace l2files {
+          +bool start(IStorage *, std::string &, std::string &)
+          +{
+          +    return false;
+          +}
+          +void stop() {}
+          +Status status()
+          +{
+          +    return Status();
+          +}
+          +} // namespace l2files
+          +
+          +#endif
           diff --git a/source/comms/L2Weather.cpp b/source/comms/L2Weather.cpp
           new file mode 100644
           index 0000000..899d0f8
@@ -496,7 +826,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..26293cb 100644
+          index e67738a..82cbaa6 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -95,6 +95,10 @@ static void normalizeShortName4(char out[5], const char *text)
@@ -706,7 +1036,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3943,1216 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3943,1564 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -1022,6 +1352,349 @@ jobs:
           +    lv_label_set_text_fmt(weatherFooter, "Updated %s%s - Blue: rain %%", at, weatherOwnPosition ? "" : " (Jakarta)");
           +}
           +
+          +static std::string sdJoin(const std::string &folder, const std::string &name)
+          +{
+          +    return (folder == "/" ? "" : folder) + "/" + name;
+          +}
+          +
+          +static void sdSize(char *out, size_t len, uint64_t bytes)
+          +{
+          +    if (bytes >= 1024ULL * 1024 * 1024)
+          +        snprintf(out, len, "%.1f GB", bytes / 1073741824.0);
+          +    else if (bytes >= 1024 * 1024)
+          +        snprintf(out, len, "%.1f MB", bytes / 1048576.0);
+          +    else
+          +        snprintf(out, len, "%u KB", static_cast<unsigned>((bytes + 1023) / 1024));
+          +}
+          +
+          +void TFTView_320x240::createSdPage(void)
+          +{
+          +    sdPage = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
+          +    lv_obj_set_style_radius(sdPage, 0, LV_PART_MAIN);
+          +    lv_obj_add_flag(sdPage, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    lv_obj_t *back = weatherBox(sdPage, 6, 4, 40, 28, 0x24292f);
+          +    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_set_ext_click_area(back, 6);
+          +    lv_obj_add_event_cb(
+          +        back, [](lv_event_t *) { THIS->sdBack(); }, LV_EVENT_CLICKED, NULL);
+          +    lv_label_set_text(weatherText(back, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_CENTER, 0, 0), LV_SYMBOL_LEFT);
+          +    sdTitle = weatherText(sdPage, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 56, 9);
+          +    lv_obj_set_size(sdTitle, 200, 20);
+          +    lv_label_set_long_mode(sdTitle, LV_LABEL_LONG_DOT);
+          +    sdClock = weatherText(sdPage, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_RIGHT, -10, 10);
+          +    for (lv_obj_t *&view : sdViews) {
+          +        view = weatherBox(sdPage, 0, 36, 320, 204, 0x000000);
+          +        lv_obj_set_style_radius(view, 0, LV_PART_MAIN);
+          +    }
+          +
+          +    // overview
+          +    lv_obj_t *capacity = weatherBox(sdViews[sdOverview], 8, 2, 304, 78, 0x24292f);
+          +    sdCapacity = weatherText(capacity, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 9);
+          +    sdBar = lv_bar_create(capacity);
+          +    lv_obj_set_pos(sdBar, 12, 37);
+          +    lv_obj_set_size(sdBar, 280, 8);
+          +    lv_obj_set_style_bg_color(sdBar, lv_color_hex(0x3a424c), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(sdBar, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(sdBar, lv_color_hex(0x67ea94), LV_PART_INDICATOR);
+          +    sdUsage = weatherText(capacity, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 53);
+          +
+          +    static const char *const titles[] = {"Files", "WiFi transfer", "Back up", "Eject"};
+          +    static const char *const hints[] = {"Browse", "Add music", "Settings and keys", "Safe to remove"};
+          +    for (int i = 0; i < 4; i++) {
+          +        lv_obj_t *tile = weatherBox(sdViews[sdOverview], 8 + i % 2 * 156, 86 + i / 2 * 58, 148, 52, 0x24292f);
+          +        lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_obj_t *title = weatherText(tile, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 7);
+          +        lv_obj_t *hint = weatherText(tile, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 29);
+          +        lv_label_set_text(title, titles[i]);
+          +        lv_label_set_text(hint, hints[i]);
+          +        if (i == 3) {
+          +            sdEjectTitle = title;
+          +            sdEjectHint = hint;
+          +        }
+          +        lv_obj_add_event_cb(
+          +            tile,
+          +            [](lv_event_t *e) {
+          +                const int tile = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+          +                if (tile == 3 && !THIS->cardDetected) { // "Mount"
+          +                    THIS->sdEjected = false;
+          +                    THIS->updateSDCard();
+          +                    THIS->showSdOverview();
+          +                    THIS->showSdCardValue();
+          +                } else if (!THIS->cardDetected) {
+          +                    THIS->showToast("No SD card");
+          +                } else if (tile == 0) {
+          +                    THIS->sdPath = "/";
+          +                    THIS->showSdView(sdFiles);
+          +                } else if (tile == 1) {
+          +                    THIS->sdTransferStart();
+          +                } else if (tile == 2) {
+          +                    THIS->fullConfigBackup(false);
+          +                } else {
+          +                    // give the player a moment to close its file
+          +                    THIS->sdStopMusic();
+          +                    lv_timer_t *timer = lv_timer_create(
+          +                        [](lv_timer_t *) {
+          +                            THIS->ejectSDCard();
+          +                            THIS->sdEjected = !THIS->cardDetected;
+          +                            THIS->showSdOverview();
+          +                            THIS->showSdCardValue();
+          +                        },
+          +                        700, NULL);
+          +                    lv_timer_set_repeat_count(timer, 1);
+          +                }
+          +            },
+          +            LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+          +    }
+          +
+          +    // files
+          +    sdList = weatherBox(sdViews[sdFiles], 0, 0, 320, 204, 0x000000);
+          +    lv_obj_add_flag(sdList, lv_obj_flag_t(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+          +    lv_obj_set_style_radius(sdList, 0, LV_PART_MAIN);
+          +    lv_obj_set_scroll_dir(sdList, LV_DIR_VER);
+          +    lv_obj_set_style_pad_bottom(sdList, 6, LV_PART_MAIN);
+          +    sdConfirm = weatherBox(sdViews[sdFiles], 8, 108, 304, 90, 0x3a424c);
+          +    lv_obj_add_flag(sdConfirm, LV_OBJ_FLAG_CLICKABLE);
+          +    sdConfirmText = weatherText(sdConfirm, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 10);
+          +    lv_obj_set_size(sdConfirmText, 280, 18);
+          +    lv_label_set_long_mode(sdConfirmText, LV_LABEL_LONG_DOT);
+          +    for (int i = 0; i < 2; i++) {
+          +        lv_obj_t *button = weatherBox(sdConfirm, 12 + i * 144, 40, 136, 38, i ? 0x24292f : 0x8b2f2a);
+          +        lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_label_set_text(weatherText(button, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_CENTER, 0, 0),
+          +                          i ? "Cancel" : "Delete");
+          +        lv_obj_add_event_cb(
+          +            button,
+          +            [](lv_event_t *e) {
+          +                const bool cancel = lv_event_get_user_data(e) != nullptr;
+          +                const int index = THIS->sdSelected;
+          +                lv_obj_add_flag(THIS->sdConfirm, LV_OBJ_FLAG_HIDDEN);
+          +                if (cancel || index < 0 || index >= static_cast<int>(THIS->sdEntries.size()))
+          +                    return;
+          +                THIS->sdStopMusic(); // never delete the file that is being played
+          +                const std::string path = sdJoin(THIS->sdPath, THIS->sdEntries[index].first);
+          +                if (!THIS->storage->remove(path.c_str()))
+          +                    THIS->showToast("Could not delete");
+          +                THIS->showSdFiles();
+          +            },
+          +            LV_EVENT_CLICKED, i ? THIS : nullptr);
+          +    }
+          +
+          +    // WiFi transfer
+          +    lv_obj_t *info = weatherBox(sdViews[sdTransfer], 8, 2, 304, 110, 0x24292f);
+          +    lv_label_set_text(weatherText(info, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_MID, 0, 8),
+          +                      "On a phone on the same WiFi, open");
+          +    sdUrl = weatherText(info, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_TOP_MID, 0, 32);
+          +    sdPin = weatherText(info, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 66);
+          +    lv_label_set_text(weatherText(info, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_MID, 0, 89),
+          +                      "MP3 goes to /music");
+          +    sdStatus = weatherText(sdViews[sdTransfer], &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_MID, 0, 122);
+          +    lv_obj_set_width(sdStatus, 304);
+          +    lv_obj_set_style_text_align(sdStatus, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+          +    lv_obj_t *stop = weatherBox(sdViews[sdTransfer], 90, 160, 140, 38, 0x24292f);
+          +    lv_obj_add_flag(stop, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_label_set_text(weatherText(stop, &ui_font_montserrat_16, 0xffa657, LV_ALIGN_CENTER, 0, 0), "Stop");
+          +    lv_obj_add_event_cb(
+          +        stop, [](lv_event_t *) { THIS->sdBack(); }, LV_EVENT_CLICKED, NULL);
+          +}
+          +
+          +void TFTView_320x240::sdStopMusic(void)
+          +{
+          +    if (l2Mp3IsPlaying())
+          +        l2Mp3Toggle();
+          +}
+          +
+          +void TFTView_320x240::openSdPage(void)
+          +{
+          +    if (!cardDetected && !sdEjected)
+          +        updateSDCard(); // a card may have been inserted since
+          +    lv_obj_remove_flag(sdPage, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(sdPage);
+          +    // a transfer that is still running keeps its view
+          +    showSdView(sdView == sdTransfer && l2files::status().running ? sdTransfer : sdOverview);
+          +}
+          +
+          +void TFTView_320x240::showSdView(SdView view)
+          +{
+          +    sdView = view;
+          +    for (int i = 0; i < 3; i++)
+          +        lv_obj_set_flag(sdViews[i], LV_OBJ_FLAG_HIDDEN, i != view);
+          +    lv_obj_add_flag(sdConfirm, LV_OBJ_FLAG_HIDDEN);
+          +    char clock[8] = "";
+          +    const time_t now = actTime;
+          +    if (VALID_TIME(now))
+          +        strftime(clock, sizeof(clock), db.config.display.use_12h_clock ? "%I:%M" : "%H:%M", localtime(&now));
+          +    lv_label_set_text(sdClock, clock);
+          +    if (view == sdOverview) {
+          +        lv_label_set_text(sdTitle, "SD card");
+          +        showSdOverview();
+          +    } else if (view == sdFiles) {
+          +        showSdFiles();
+          +    } else {
+          +        lv_label_set_text(sdTitle, "WiFi transfer");
+          +    }
+          +}
+          +
+          +void TFTView_320x240::showSdOverview(void)
+          +{
+          +    StorageInfo info;
+          +    const bool ok = cardDetected && storage && storage->info(info) && info.size;
+          +    lv_label_set_text(sdEjectTitle, cardDetected ? "Eject" : "Mount");
+          +    lv_label_set_text(sdEjectHint, cardDetected ? "Safe to remove" : "Read the card again");
+          +    if (!ok) {
+          +        lv_label_set_text(sdCapacity, "No SD card");
+          +        lv_label_set_text(sdUsage, "Insert a FAT32 card, then tap Mount");
+          +        lv_bar_set_value(sdBar, 0, LV_ANIM_OFF);
+          +        return;
+          +    }
+          +    char free[16], size[16];
+          +    sdSize(free, sizeof(free), info.free);
+          +    sdSize(size, sizeof(size), info.size);
+          +    lv_label_set_text_fmt(sdCapacity, "%s free of %s", free, size);
+          +    const int used = static_cast<int>(info.used * 100 / info.size);
+          +    lv_bar_set_value(sdBar, used, LV_ANIM_OFF);
+          +    lv_label_set_text_fmt(sdUsage, "%d%% used - %s", used,
+          +                          info.fat == StorageInfo::eExFat   ? "exFAT"
+          +                          : info.fat == StorageInfo::eFat32 ? "FAT32"
+          +                                                            : "FAT16");
+          +}
+          +
+          +void TFTView_320x240::showSdFiles(void)
+          +{
+          +    constexpr size_t c_maxEntries = 80;
+          +    lv_label_set_text(sdTitle, sdPath == "/" ? "Files" : sdPath.c_str());
+          +    lv_obj_add_flag(sdConfirm, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_clean(sdList);
+          +    lv_obj_scroll_to_y(sdList, 0, LV_ANIM_OFF);
+          +    sdEntries.clear();
+          +    sdSelected = -1;
+          +    bool more = false;
+          +    const bool ok = storage && storage->list(sdPath.c_str(), [&](const char *name, bool isDir) {
+          +        if (name[0] == '.' || strcmp(name, "System Volume Information") == 0)
+          +            return;
+          +        if (sdEntries.size() < c_maxEntries)
+          +            sdEntries.emplace_back(name, isDir);
+          +        else
+          +            more = true;
+          +    });
+          +    // folders first, then by name
+          +    std::sort(sdEntries.begin(), sdEntries.end(),
+          +              [](const std::pair<std::string, bool> &a, const std::pair<std::string, bool> &b) {
+          +                  return a.second != b.second ? a.second : a.first < b.first;
+          +              });
+          +
+          +    int y = 0;
+          +    for (size_t i = 0; i < sdEntries.size(); i++, y += 36) {
+          +        const std::string &name = sdEntries[i].first;
+          +        const bool folder = sdEntries[i].second;
+          +        lv_obj_t *row = weatherBox(sdList, 8, y, 304, 32, 0x24292f);
+          +        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+          +        const bool audio = name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".mp3") == 0;
+          +        lv_label_set_text(weatherText(row, &lv_font_montserrat_16, folder ? 0x67ea94 : 0x8b949e, LV_ALIGN_LEFT_MID, 10, 0),
+          +                          folder  ? LV_SYMBOL_DIRECTORY
+          +                          : audio ? LV_SYMBOL_AUDIO
+          +                                  : LV_SYMBOL_FILE);
+          +        lv_obj_t *label = weatherText(row, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_LEFT_MID, 36, 0);
+          +        lv_obj_set_size(label, folder ? 256 : 188, 18);
+          +        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+          +        lv_label_set_text(label, name.c_str());
+          +        if (!folder) {
+          +            std::unique_ptr<IFile> file = storage->open(sdJoin(sdPath, name).c_str(), OpenMode::Read);
+          +            char size[16] = "";
+          +            if (file)
+          +                sdSize(size, sizeof(size), file->size());
+          +            lv_label_set_text(weatherText(row, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_RIGHT_MID, -10, 0), size);
+          +        }
+          +        lv_obj_add_event_cb(
+          +            row,
+          +            [](lv_event_t *e) {
+          +                const int index = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
+          +                if (index >= static_cast<int>(THIS->sdEntries.size()))
+          +                    return;
+          +                const std::pair<std::string, bool> &entry = THIS->sdEntries[index];
+          +                if (entry.second) {
+          +                    THIS->sdPath = sdJoin(THIS->sdPath, entry.first);
+          +                    // the row that was tapped is deleted by showing the folder, so do that afterwards
+          +                    lv_async_call([](void *) { THIS->showSdFiles(); }, NULL);
+          +                } else {
+          +                    THIS->sdSelected = index;
+          +                    lv_label_set_text(THIS->sdConfirmText, entry.first.c_str());
+          +                    lv_obj_remove_flag(THIS->sdConfirm, LV_OBJ_FLAG_HIDDEN);
+          +                }
+          +            },
+          +            LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+          +    }
+          +    if (!ok || sdEntries.empty() || more)
+          +        lv_label_set_text(weatherText(sdList, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 14, y + 6),
+          +                          !ok    ? "Cannot read the card"
+          +                          : more ? "Only the first 80 are shown"
+          +                                 : "This folder is empty");
+          +}
+          +
+          +void TFTView_320x240::sdBack(void)
+          +{
+          +    if (sdView == sdFiles && sdPath != "/") {
+          +        const size_t slash = sdPath.find_last_of('/');
+          +        sdPath = slash == 0 ? "/" : sdPath.substr(0, slash);
+          +        showSdFiles();
+          +    } else if (sdView != sdOverview) {
+          +        if (sdView == sdTransfer)
+          +            l2files::stop();
+          +        showSdView(sdOverview);
+          +    } else {
+          +        lv_obj_add_flag(sdPage, LV_OBJ_FLAG_HIDDEN);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::sdTransferStart(void)
+          +{
+          +    std::string url, pin;
+          +    sdStopMusic(); // the player must not read a file that is being replaced
+          +    if (!l2files::start(storage, url, pin)) {
+          +        showToast(l2files::status().running ? "Still stopping, try again" : "Connect WiFi first");
+          +        return;
+          +    }
+          +    lv_label_set_text(sdUrl, url.c_str());
+          +    lv_label_set_text_fmt(sdPin, "User: wio    Password: %s", pin.c_str());
+          +    lv_label_set_text(sdStatus, "Waiting for files...");
+          +    showSdView(sdTransfer);
+          +}
+          +
+          +void TFTView_320x240::showSdCardValue(void)
+          +{
+          +    StorageInfo info;
+          +    char value[32] = "No card";
+          +    if (cardDetected && storage && storage->info(info)) {
+          +        char free[16];
+          +        sdSize(free, sizeof(free), info.free);
+          +        snprintf(value, sizeof(value), "%s free", free);
+          +    }
+          +    lv_label_set_text(cardValue[8], value);
+          +}
+          +
+          +void TFTView_320x240::updateSd(void)
+          +{
+          +    if (sdSeconds++ % 30 == 0)
+          +        showSdCardValue();
+          +    if (sdView != sdTransfer)
+          +        return;
+          +    const l2files::Status status = l2files::status();
+          +    char size[16];
+          +    sdSize(size, sizeof(size), status.bytes);
+          +    // ten minutes without anything, or the WiFi is gone: close the server
+          +    if (!status.running || (!status.busy && status.idle > 10 * 60 * 1000)) {
+          +        l2files::stop();
+          +        showSdView(sdOverview);
+          +        showToast("WiFi transfer stopped");
+          +        showSdCardValue();
+          +    } else if (status.busy) {
+          +        lv_label_set_text_fmt(sdStatus, "Receiving %s\n%s", status.name, size);
+          +    } else if (status.failed) {
+          +        lv_label_set_text_fmt(sdStatus, "Failed: %s", status.name);
+          +    } else if (status.files) {
+          +        lv_label_set_text_fmt(sdStatus, "Received %d file(s)\nLast: %s", status.files, status.name);
+          +    }
+          +}
+          +
           +void TFTView_320x240::createChatTools(void)
           +{
           +    lv_obj_t *parent = lv_obj_get_parent(objects.message_input_area);
@@ -1071,6 +1744,7 @@ jobs:
           +                THIS->updateQuickPanel();
           +            if (THIS->homeCards && ++ticks % 20 == 0) {
           +                THIS->updateWeather();
+          +                THIS->updateSd();
           +                THIS->updatePages();
           +                THIS->syncUnread();
           +            }
@@ -1217,12 +1891,13 @@ jobs:
           +    homeDate = text(homeCards, &ui_font_montserrat_14, 0xb8c0c8);
           +    lv_obj_align(homeDate, LV_ALIGN_TOP_RIGHT, -10, 20);
           +
-          +    const char *const titles[] = {"Chat", "Nodes", "GPS", "Radio", "Music", "More", "WiFi", "Weather"};
-          +    for (int i = 0; i < 8; i++) {
+          +    const char *const titles[] = {"Chat", "Nodes", "GPS", "Radio", "Music", "More", "WiFi", "Weather", "SD card"};
+          +    for (int i = 0; i < 9; i++) {
           +        lv_obj_t *card = box(homeCards, 0x24292f);
           +        lv_obj_set_style_radius(card, 10, LV_PART_MAIN);
           +        lv_obj_set_size(card, lv_pct(48), 44);
-          +        const int place = i == 5 ? 7 : i == 6 ? 5 : i == 7 ? 6 : i; // shown as ... Music, WiFi, Weather, More
+          +        // shown as ... Music, WiFi, Weather, SD card, More
+          +        const int place = i == 5 ? 8 : i == 6 ? 5 : i == 7 ? 6 : i == 8 ? 7 : i;
           +        lv_obj_align(card, place % 2 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, place % 2 ? -4 : 4, 62 + (place / 2) * 54);
           +        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
           +        // WiFi restarts the device, so it needs a long press
@@ -1270,6 +1945,7 @@ jobs:
           +    }
           +
           +    createWeather();
+          +    createSdPage();
           +    createQuickPanel();
           +}
           +
@@ -1329,6 +2005,8 @@ jobs:
           +        lv_obj_add_flag(THIS->homeCards, LV_OBJ_FLAG_HIDDEN);
           +    else if (card == 7)
           +        THIS->openWeather();
+          +    else if (card == 8)
+          +        THIS->openSdPage();
           +    else // same action as holding the WiFi button of the classic menu
           +        lv_obj_send_event(objects.home_wlan_button, LV_EVENT_LONG_PRESSED, NULL);
           +}
@@ -1496,7 +2174,7 @@ jobs:
           +    lv_obj_set_style_bg_opa(lockMessages, LV_OPA_COVER, LV_PART_MAIN);
           +    lv_obj_set_style_radius(lockMessages, 8, LV_PART_MAIN);
           +    lv_obj_set_style_pad_all(lockMessages, 6, LV_PART_MAIN);
-          +    lv_label_set_text(text(&ui_font_montserrat_14, 0x808080, LV_ALIGN_BOTTOM_MID, 0, -14), "Double press WAKE to unlock");
+          +    lv_label_set_text(text(&ui_font_montserrat_14, 0x808080, LV_ALIGN_BOTTOM_MID, 0, -14), "Press wake button twice to unlock");
           +
           +    updateLockScreen();
           +    lockTimer = lv_timer_create([](lv_timer_t *) { THIS->updateLockScreen(); }, 1000, NULL);
@@ -1923,7 +2601,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +6742,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +7090,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -1931,7 +2609,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +6753,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +7101,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -1939,7 +2617,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +7106,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +7454,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -1953,7 +2631,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +7454,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +7802,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -1979,7 +2657,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +7504,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +7852,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -1987,7 +2665,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,19 +7512,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +7860,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -2017,7 +2695,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +7541,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +7889,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -2038,7 +2716,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +7603,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +7951,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -2053,7 +2731,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +7940,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +8288,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -2079,7 +2757,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +8002,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +8350,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -2087,7 +2765,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +8482,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +8830,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -2095,7 +2773,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +8671,19 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +9019,21 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -2103,6 +2781,8 @@ jobs:
           +            lv_obj_add_flag(quickPanel, LV_OBJ_FLAG_HIDDEN);
           +        if (weatherPage)
           +            lv_obj_add_flag(weatherPage, LV_OBJ_FLAG_HIDDEN);
+          +        if (sdPage) // a running transfer goes on, its view is shown again from the SD card
+          +            lv_obj_add_flag(sdPage, LV_OBJ_FLAG_HIDDEN);
                    pendingFocusRestoreOnMainLoad = false;
                    ILOG_DEBUG("showing blank screen");
           +        if (!lockOverlay) {
@@ -2115,7 +2795,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +8692,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +9042,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -2132,7 +2812,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7865,7 +9265,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +9615,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -2141,7 +2821,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +9285,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +9635,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -2150,7 +2830,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7948,14 +9348,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,14 +9698,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -2181,7 +2861,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +9409,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +9759,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -2190,7 +2870,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +9500,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +9850,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -2199,7 +2879,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +9509,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +9859,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -2209,7 +2889,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +9565,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +9915,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -2246,7 +2926,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +9734,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +10084,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
