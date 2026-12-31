@@ -140,10 +140,10 @@ jobs:
           +} // namespace l2files
           diff --git a/include/comms/L2Trip.h b/include/comms/L2Trip.h
           new file mode 100644
-          index 0000000..b3cba8f
+          index 0000000..1882dd2
           --- /dev/null
           +++ b/include/comms/L2Trip.h
-          @@ -0,0 +1,20 @@
+          @@ -0,0 +1,32 @@
           +#pragma once
           +// Today's trip, counted and recorded by the firmware (src/L2Trip.h there has the same structure)
           +#include <cstdint>
@@ -160,6 +160,18 @@ jobs:
           +    uint32_t points;   // of the track
           +    char file[32];     // name of the track, empty until the first point
           +};
+          +// the GPS as it is now, for the GPS page; asking keeps the receiver awake for a few seconds
+          +struct L2GpsInfo {
+          +    uint8_t state; // 0 off, 1 searching, 2 fix, 3 fixed position
+          +    uint8_t sats;
+          +    uint16_t dop; // in hundredths, 0 if unknown
+          +    int32_t latitude, longitude; // degrees * 1e7
+          +    int32_t altitude;            // metres
+          +    uint16_t speed;              // km/h
+          +    uint16_t heading;            // degrees, direction of movement
+          +    uint32_t age;                // seconds since the fix
+          +};
+          +void l2GpsGet(L2GpsInfo *info);
           +void l2TripGet(L2TripInfo *info);
           +void l2TripRecord(bool on);
           +void l2TripReset(void);
@@ -384,7 +396,7 @@ jobs:
                                             const char *textmsg);
                virtual void removeTextMessages(uint32_t from, uint32_t to, uint8_t ch);
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..5a9aaf6 100644
+          index be3a290..ed5f865 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
           @@ -1,4 +1,11 @@
@@ -407,7 +419,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +541,149 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +541,166 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -446,6 +458,23 @@ jobs:
           +    lv_obj_t *tripValue[6]{}; // distance, moving, average, climb, descent, elevation
           +    lv_obj_t *tripRecordText = nullptr;
           +    lv_obj_t *tripFooter = nullptr;
+          +
+          +    // GPS: its Home card and pages for the numbers, the GPS mode and who gets the position
+          +    enum GpsView { eGpsInfo, eGpsMode, eGpsSharing, eGpsPrecision };
+          +    void createGpsPage(void);
+          +    void openGpsPage(void);
+          +    void showGpsView(GpsView view);
+          +    void updateGps(void); // once a second
+          +    void setGpsMode(int mode);
+          +    void setSharing(int channel, uint32_t precision);
+          +    lv_obj_t *gpsPage = nullptr;
+          +    lv_obj_t *gpsBadge = nullptr; // on the Home card
+          +    lv_obj_t *gpsClock = nullptr;
+          +    lv_obj_t *gpsValue[8]{}; // fix, accuracy, lat, lon, altitude, speed, fix time, course
+          +    lv_obj_t *gpsArrow = nullptr;
+          +    lv_point_precise_t gpsArrowPoints[5]{};
+          +    GpsView gpsView = eGpsInfo;
+          +    int gpsChannel = 0; // whose precision is being chosen
           +
           +    // SD card: its Home card and a page with capacity, files, WiFi transfer, backup and eject
           +    enum SdView { sdOverview, sdFiles, sdTransfer };
@@ -1080,7 +1109,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..7928da1 100644
+          index e67738a..4f1658c 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1301,7 +1330,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +3947,1723 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3830,6 +3947,2095 @@ void TFTView_320x240::showUrlInputArea(bool show)
                }
            }
            
@@ -1994,6 +2023,366 @@ jobs:
           +    }
           +}
           +
+          +// what a channel's precision (bits of the coordinates) means on the ground
+          +static const char *sharingText(uint32_t bits)
+          +{
+          +    static const char *const sizes[] = {"~23 km", "~12 km", "~5.8 km", "~3 km",  "~1.5 km",
+          +                                        "~700 m", "~350 m", "~200 m", "~90 m",  "~50 m"};
+          +    if (bits == 0)
+          +        return "Off";
+          +    if (bits >= 32)
+          +        return "Precise";
+          +    if (bits < 10)
+          +        return "Very rough";
+          +    return bits <= 19 ? sizes[bits - 10] : "< 50 m";
+          +}
+          +
+          +// same rule as the firmware: the well-known keys can be read by anybody
+          +static bool publicKey(const meshtastic_Channel *channels, int count, int index)
+          +{
+          +    static const uint8_t common[] = {0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59, 0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69};
+          +    const meshtastic_Channel &channel = channels[index];
+          +    const auto &psk = channel.settings.psk;
+          +    if (psk.size == 0 && channel.role == meshtastic_Channel_Role_SECONDARY) {
+          +        for (int i = 0; i < count; i++)
+          +            if (channels[i].role == meshtastic_Channel_Role_PRIMARY)
+          +                return publicKey(channels, count, i);
+          +        return true;
+          +    }
+          +    return psk.size <= 1 || (psk.size == 16 && memcmp(psk.bytes, common, sizeof(common)) == 0);
+          +}
+          +
+          +// the precision that goes out on a channel; the firmware coarsens it on public keys
+          +static uint32_t sharedBits(const meshtastic_Channel *channels, int count, int index)
+          +{
+          +    const meshtastic_Channel &channel = channels[index];
+          +    if (channel.role == meshtastic_Channel_Role_DISABLED || !channel.settings.has_module_settings)
+          +        return 0;
+          +    const uint32_t bits = channel.settings.module_settings.position_precision;
+          +    return bits > 15 && publicKey(channels, count, index) ? 15 : bits;
+          +}
+          +
+          +// the position is broadcast on the first channel that shares it
+          +static int sharingChannel(const meshtastic_Channel *channels, int count)
+          +{
+          +    for (int i = 0; i < count; i++)
+          +        if (sharedBits(channels, count, i))
+          +            return i;
+          +    return -1;
+          +}
+          +
+          +static const char *channelTitle(const meshtastic_Channel &channel, const meshtastic_Config_LoRaConfig &lora, char (&out)[16])
+          +{
+          +    if (channel.settings.name[0])
+          +        lv_snprintf(out, sizeof(out), "%.*s", static_cast<int>(strnlen(channel.settings.name, 12)), channel.settings.name);
+          +    else
+          +        lv_snprintf(out, sizeof(out), "%s", LoRaPresets::modemPresetToString(lora.modem_preset));
+          +    return out;
+          +}
+          +
+          +void TFTView_320x240::createGpsPage(void)
+          +{
+          +    gpsBadge = weatherText(lv_obj_get_parent(cardValue[2]), &ui_font_montserrat_14, 0xffa657, LV_ALIGN_TOP_RIGHT, -8, 4);
+          +    gpsPage = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
+          +    lv_obj_set_style_radius(gpsPage, 0, LV_PART_MAIN);
+          +    lv_obj_add_flag(gpsPage, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +}
+          +
+          +void TFTView_320x240::openGpsPage(void)
+          +{
+          +    lv_obj_remove_flag(gpsPage, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(gpsPage);
+          +    showGpsView(eGpsInfo);
+          +}
+          +
+          +void TFTView_320x240::showGpsView(GpsView view)
+          +{
+          +    gpsView = view;
+          +    gpsClock = nullptr;
+          +    gpsArrow = nullptr;
+          +    lv_obj_clean(gpsPage);
+          +
+          +    lv_obj_t *back = weatherBox(gpsPage, 6, 4, 40, 28, 0x24292f);
+          +    lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_set_ext_click_area(back, 6);
+          +    // the page is rebuilt after the event, not while its button is still handling it
+          +    lv_obj_add_event_cb(
+          +        back,
+          +        [](lv_event_t *) {
+          +            lv_async_call(
+          +                [](void *) {
+          +                    if (THIS->gpsView == eGpsInfo)
+          +                        lv_obj_add_flag(THIS->gpsPage, LV_OBJ_FLAG_HIDDEN);
+          +                    else
+          +                        THIS->showGpsView(THIS->gpsView == eGpsPrecision ? eGpsSharing : eGpsInfo);
+          +                },
+          +                NULL);
+          +        },
+          +        LV_EVENT_CLICKED, NULL);
+          +    lv_label_set_text(weatherText(back, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_CENTER, 0, 0), LV_SYMBOL_LEFT);
+          +    lv_obj_t *title = weatherText(gpsPage, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 56, 9);
+          +    gpsClock = weatherText(gpsPage, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_RIGHT, -10, 10);
+          +
+          +    const meshtastic_Config_PositionConfig &position = db.config.position;
+          +    const bool gpsOn = position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+          +    const int mode = !gpsOn ? 0 : position.gps_update_interval == 600 ? 2 : 1;
+          +    const int shared = sharingChannel(db.channel, c_max_channels);
+          +
+          +    auto footnote = [this](int y, const char *text) {
+          +        lv_label_set_text(weatherText(gpsPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 10, y), text);
+          +    };
+          +    // a choice with a symbol, a name and a few words; the chosen one is green
+          +    auto choice = [this](int x, int y, int w, int h, const char *symbol, const char *name, const char *about, bool chosen,
+          +                         bool possible, int value, lv_event_cb_t held) {
+          +        lv_obj_t *card = weatherBox(gpsPage, x, y, w, h, chosen ? 0x173d2a : 0x24292f);
+          +        if (chosen) {
+          +            lv_obj_set_style_border_width(card, 2, LV_PART_MAIN);
+          +            lv_obj_set_style_border_color(card, lv_color_hex(0x67ea94), LV_PART_MAIN);
+          +        }
+          +        lv_obj_t *badge = weatherBox(card, 6, 6, 26, 26, chosen ? 0x67ea94 : 0x000000);
+          +        lv_obj_set_style_radius(badge, 6, LV_PART_MAIN);
+          +        lv_label_set_text(weatherText(badge, &lv_font_montserrat_16, chosen ? 0x000000 : possible ? 0x67ea94 : 0x6b737c,
+          +                                      LV_ALIGN_CENTER, 0, 0),
+          +                          chosen ? LV_SYMBOL_OK : symbol);
+          +        lv_label_set_text(
+          +            weatherText(card, &ui_font_montserrat_16, possible ? 0xffffff : 0x6b737c, LV_ALIGN_TOP_LEFT, 40, 10), name);
+          +        lv_label_set_text(
+          +            weatherText(card, &ui_font_montserrat_14, possible ? 0x8b949e : 0x6b737c, LV_ALIGN_TOP_LEFT, 6, 40), about);
+          +        if (possible) {
+          +            lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+          +            lv_obj_add_event_cb(card, held, LV_EVENT_LONG_PRESSED, reinterpret_cast<void *>(static_cast<intptr_t>(value)));
+          +        }
+          +    };
+          +
+          +    if (view == eGpsInfo) {
+          +        lv_label_set_text(title, "GPS");
+          +        lv_obj_t *map = weatherBox(gpsPage, 190, 4, 60, 28, 0x24292f);
+          +        lv_obj_add_flag(map, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_obj_set_ext_click_area(map, 4);
+          +        lv_label_set_text(weatherText(map, &ui_font_montserrat_14, 0x67ea94, LV_ALIGN_CENTER, 0, 0), "Map");
+          +        lv_obj_add_event_cb(
+          +            map,
+          +            [](lv_event_t *) {
+          +                lv_obj_add_flag(THIS->gpsPage, LV_OBJ_FLAG_HIDDEN);
+          +                lv_obj_send_event(objects.map_button, LV_EVENT_CLICKED, NULL);
+          +            },
+          +            LV_EVENT_CLICKED, NULL);
+          +        lv_obj_align(gpsClock, LV_ALIGN_TOP_RIGHT, -8, 10);
+          +
+          +        lv_obj_t *status = weatherBox(gpsPage, 8, 38, 304, 24, 0x24292f);
+          +        lv_obj_set_style_radius(status, 8, LV_PART_MAIN);
+          +        gpsValue[0] = weatherText(status, &ui_font_montserrat_14, 0x67ea94, LV_ALIGN_LEFT_MID, 10, 0);
+          +        gpsValue[1] = weatherText(status, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_RIGHT_MID, -10, 0);
+          +        static const char *const names[] = {"LAT", "LON", "ALT", "SPEED", "FIX"};
+          +        for (int i = 0; i < 5; i++) {
+          +            lv_label_set_text(weatherText(gpsPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 10, 70 + i * 21),
+          +                              names[i]);
+          +            gpsValue[2 + i] = weatherText(gpsPage, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_LEFT, 66, 70 + i * 21);
+          +        }
+          +        lv_obj_t *ring = weatherBox(gpsPage, 214, 68, 90, 90, 0x000000);
+          +        lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+          +        lv_obj_set_style_border_width(ring, 2, LV_PART_MAIN);
+          +        lv_obj_set_style_border_color(ring, lv_color_hex(0x3a424c), LV_PART_MAIN);
+          +        lv_label_set_text(weatherText(ring, &ui_font_montserrat_14, 0xffa657, LV_ALIGN_TOP_MID, 0, 2), "N");
+          +        lv_label_set_text(weatherText(ring, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_BOTTOM_MID, 0, -2), "S");
+          +        lv_label_set_text(weatherText(ring, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_LEFT_MID, 4, 0), "W");
+          +        lv_label_set_text(weatherText(ring, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_RIGHT_MID, -4, 0), "E");
+          +        gpsArrow = lv_line_create(gpsPage);
+          +        lv_obj_set_pos(gpsArrow, 0, 0);
+          +        lv_obj_set_style_line_width(gpsArrow, 3, LV_PART_MAIN);
+          +        lv_obj_set_style_line_color(gpsArrow, lv_color_hex(0x67ea94), LV_PART_MAIN);
+          +        lv_obj_add_flag(gpsArrow, LV_OBJ_FLAG_HIDDEN);
+          +        gpsValue[7] = weatherText(gpsPage, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_MID, 99, 161);
+          +
+          +        static const char *const modes[] = {"Off", "On", "Eco"};
+          +        for (int i = 0; i < 2; i++) {
+          +            lv_obj_t *button = weatherBox(gpsPage, 8 + i * 156, 184, 148, 50, 0x24292f);
+          +            lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +            lv_label_set_text(weatherText(button, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 6),
+          +                              i ? "Sharing" : "GPS mode");
+          +            lv_label_set_text(weatherText(button, &ui_font_montserrat_16, i ? 0xffa657 : 0x67ea94, LV_ALIGN_TOP_LEFT, 12, 26),
+          +                              !i           ? modes[mode]
+          +                              : shared < 0 ? "Private"
+          +                                           : sharingText(sharedBits(db.channel, c_max_channels, shared)));
+          +            lv_label_set_text(weatherText(button, &lv_font_montserrat_16, 0x8b949e, LV_ALIGN_RIGHT_MID, -10, 0),
+          +                              LV_SYMBOL_RIGHT);
+          +            lv_obj_add_event_cb(
+          +                button,
+          +                [](lv_event_t *e) {
+          +                    lv_async_call(
+          +                        [](void *view) {
+          +                            THIS->showGpsView(static_cast<GpsView>(reinterpret_cast<intptr_t>(view)));
+          +                        },
+          +                        lv_event_get_user_data(e));
+          +                },
+          +                LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i ? eGpsSharing : eGpsMode)));
+          +        }
+          +    } else if (view == eGpsMode) {
+          +        lv_label_set_text(title, "GPS mode");
+          +        static const char *const symbols[] = {LV_SYMBOL_POWER, LV_SYMBOL_GPS, LV_SYMBOL_BATTERY_2};
+          +        static const char *const names[] = {"Off", "On", "Eco"};
+          +        static const char *const about[] = {"Receiver\noff", "Normal\nupdates", "Every\n10 min"};
+          +        auto held = [](lv_event_t *e) {
+          +            THIS->setGpsMode(static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e))));
+          +        };
+          +        for (int i = 0; i < 3; i++)
+          +            choice(8 + i * 103, 42, 98, 100, symbols[i], names[i], about[i], mode == i, true, i, held);
+          +        footnote(154, "Hold a card to switch.\nChanging the mode restarts the device.\nRecording a trip keeps GPS awake.");
+          +    } else if (view == eGpsSharing) {
+          +        lv_label_set_text(title, "Sharing");
+          +        footnote(40, "Share my position on");
+          +        lv_obj_t *list = weatherBox(gpsPage, 0, 60, 320, 146, 0x000000);
+          +        lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+          +        lv_obj_set_scroll_dir(list, LV_DIR_VER);
+          +        int row = 0;
+          +        for (int i = 0; i < c_max_channels; i++) {
+          +            const meshtastic_Channel &channel = db.channel[i];
+          +            if (channel.role == meshtastic_Channel_Role_DISABLED)
+          +                continue;
+          +            lv_obj_t *button = weatherBox(list, 8, row++ * 49, 304, 45, 0x24292f);
+          +            lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +            char name[16];
+          +            lv_label_set_text(weatherText(button, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 4),
+          +                              channelTitle(channel, db.config.lora, name));
+          +            lv_label_set_text_fmt(weatherText(button, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_LEFT, 12, 25), "%s%s",
+          +                                  publicKey(db.channel, c_max_channels, i) ? "Public key" : "Own key",
+          +                                  i == shared ? " - sent here" : "");
+          +            const uint32_t bits = sharedBits(db.channel, c_max_channels, i);
+          +            lv_label_set_text(
+          +                weatherText(button, &ui_font_montserrat_16, bits ? 0xffa657 : 0x8b949e, LV_ALIGN_TOP_RIGHT, -30, 4),
+          +                sharingText(bits));
+          +            lv_label_set_text(weatherText(button, &lv_font_montserrat_16, 0x8b949e, LV_ALIGN_RIGHT_MID, -10, 0),
+          +                              LV_SYMBOL_RIGHT);
+          +            lv_obj_add_event_cb(
+          +                button,
+          +                [](lv_event_t *e) {
+          +                    THIS->gpsChannel = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
+          +                    lv_async_call([](void *) { THIS->showGpsView(eGpsPrecision); }, NULL);
+          +                },
+          +                LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+          +        }
+          +        footnote(214, db.module_config.mqtt.enabled && db.module_config.mqtt.map_reporting_enabled ? "Public map (MQTT): on"
+          +                                                                                                  : "Public map (MQTT): off");
+          +    } else {
+          +        char name[16];
+          +        lv_label_set_text(title, channelTitle(db.channel[gpsChannel], db.config.lora, name));
+          +        const bool open = publicKey(db.channel, c_max_channels, gpsChannel);
+          +        const uint32_t bits = sharedBits(db.channel, c_max_channels, gpsChannel);
+          +        auto held = [](lv_event_t *e) {
+          +            THIS->setSharing(THIS->gpsChannel, static_cast<uint32_t>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e))));
+          +        };
+          +        choice(8, 38, 148, 84, LV_SYMBOL_CLOSE, "Off", "Nobody gets it", bits == 0, true, 0, held);
+          +        choice(164, 38, 148, 84, LV_SYMBOL_GPS, "3 km", "Town or district", bits == 13, true, 13, held);
+          +        choice(8, 128, 148, 84, LV_SYMBOL_GPS, "700 m", "Neighbourhood", bits == 15, true, 15, held);
+          +        choice(164, 128, 148, 84, LV_SYMBOL_GPS, "Precise", open ? "Own key only" : "Your exact spot", bits == 32, !open, 32,
+          +               held);
+          +        footnote(218, "Hold to choose. Old positions may stay.");
+          +    }
+          +    updateGps();
+          +}
+          +
+          +void TFTView_320x240::setGpsMode(int mode)
+          +{
+          +    meshtastic_Config_PositionConfig position = db.config.position;
+          +    position.gps_mode = mode ? meshtastic_Config_PositionConfig_GpsMode_ENABLED
+          +                             : meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+          +    if (mode == 2)
+          +        position.gps_update_interval = 600;
+          +    else if (mode == 1 && position.gps_update_interval == 600)
+          +        position.gps_update_interval = 0; // back to the normal interval
+          +    updatePositionConfig(position);
+          +    controller->sendConfig(meshtastic_Config_PositionConfig{position}, ownNode);
+          +    showToast("Saved, restarting...");
+          +    lv_async_call([](void *) { THIS->showGpsView(eGpsInfo); }, NULL);
+          +}
+          +
+          +void TFTView_320x240::setSharing(int index, uint32_t precision)
+          +{
+          +    meshtastic_Channel channel = db.channel[index];
+          +    channel.settings.has_module_settings = true;
+          +    channel.settings.module_settings.position_precision = precision;
+          +    updateChannelConfig(channel);
+          +    controller->sendConfig(channel, ownNode);
+          +    showToast(precision ? "Sharing saved" : "Not shared on this channel");
+          +    lv_async_call([](void *) { THIS->showGpsView(eGpsSharing); }, NULL);
+          +}
+          +
+          +void TFTView_320x240::updateGps(void)
+          +{
+          +    // Home: who gets the position
+          +    const int shared = sharingChannel(db.channel, c_max_channels);
+          +    lv_label_set_text(gpsBadge, shared < 0 ? "Private" : sharingText(sharedBits(db.channel, c_max_channels, shared)));
+          +    lv_obj_set_style_text_color(gpsBadge, lv_color_hex(shared < 0 ? 0x8b949e : 0xffa657), LV_PART_MAIN);
+          +    if (lv_obj_has_flag(gpsPage, LV_OBJ_FLAG_HIDDEN) || !gpsClock)
+          +        return;
+          +
+          +    char clock[8] = "";
+          +    const time_t now = actTime;
+          +    if (VALID_TIME(now))
+          +        strftime(clock, sizeof(clock), db.config.display.use_12h_clock ? "%I:%M" : "%H:%M", localtime(&now));
+          +    lv_label_set_text(gpsClock, clock);
+          +    if (gpsView != eGpsInfo)
+          +        return;
+          +
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    if (gps.state == 0)
+          +        lv_label_set_text(gpsValue[0], "GPS is off");
+          +    else if (gps.state == 1)
+          +        lv_label_set_text_fmt(gpsValue[0], "Searching - %u satellites", gps.sats);
+          +    else if (gps.state == 2)
+          +        lv_label_set_text_fmt(gpsValue[0], "Fix - %u satellites", gps.sats);
+          +    else
+          +        lv_label_set_text(gpsValue[0], "Fixed position");
+          +    if (gps.state == 2 && gps.dop)
+          +        lv_label_set_text_fmt(gpsValue[1], "DOP %u.%u (%s)", gps.dop / 100, gps.dop % 100 / 10,
+          +                              gps.dop < 200 ? "good" : gps.dop < 500 ? "fair" : "poor");
+          +    else
+          +        lv_label_set_text(gpsValue[1], "");
+          +
+          +    if (gps.state < 2) {
+          +        for (int i = 2; i < 8; i++)
+          +            lv_label_set_text(gpsValue[i], i < 7 ? "-" : "");
+          +        lv_obj_add_flag(gpsArrow, LV_OBJ_FLAG_HIDDEN);
+          +        return;
+          +    }
+          +    char text[32];
+          +    const double lat = gps.latitude * 1e-7, lon = gps.longitude * 1e-7;
+          +    snprintf(text, sizeof(text), "%.5f\xC2\xB0 %c", fabs(lat), lat < 0 ? 'S' : 'N');
+          +    lv_label_set_text(gpsValue[2], text);
+          +    snprintf(text, sizeof(text), "%.5f\xC2\xB0 %c", fabs(lon), lon < 0 ? 'W' : 'E');
+          +    lv_label_set_text(gpsValue[3], text);
+          +    lv_label_set_text_fmt(gpsValue[4], "%d m", static_cast<int>(gps.altitude));
+          +    if (gps.state == 3) {
+          +        lv_label_set_text(gpsValue[5], "-");
+          +        lv_label_set_text(gpsValue[6], "set by hand");
+          +        lv_label_set_text(gpsValue[7], "");
+          +        return;
+          +    }
+          +    lv_label_set_text_fmt(gpsValue[5], "%u km/h", gps.speed);
+          +    if (gps.age < 5)
+          +        lv_label_set_text(gpsValue[6], "just now");
+          +    else
+          +        lv_label_set_text_fmt(gpsValue[6], "%u s ago", static_cast<unsigned>(gps.age));
+          +
+          +    // the arrow shows where you are going; standing still there is no direction
+          +    if (gps.speed < 2) {
+          +        lv_obj_add_flag(gpsArrow, LV_OBJ_FLAG_HIDDEN);
+          +        lv_label_set_text(gpsValue[7], "Not moving");
+          +        return;
+          +    }
+          +    static const float shape[5][2] = {{0, -21}, {-11, 15}, {0, 7}, {11, 15}, {0, -21}};
+          +    const float angle = gps.heading * 3.14159265f / 180;
+          +    for (int i = 0; i < 5; i++) {
+          +        gpsArrowPoints[i].x = 259 + shape[i][0] * cosf(angle) - shape[i][1] * sinf(angle);
+          +        gpsArrowPoints[i].y = 113 + shape[i][0] * sinf(angle) + shape[i][1] * cosf(angle);
+          +    }
+          +    lv_line_set_points(gpsArrow, gpsArrowPoints, 5);
+          +    lv_obj_remove_flag(gpsArrow, LV_OBJ_FLAG_HIDDEN);
+          +    static const char *const points[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+          +    lv_label_set_text_fmt(gpsValue[7], "%u\xC2\xB0 %s", gps.heading % 360, points[((gps.heading + 22) / 45) % 8]);
+          +}
+          +
           +void TFTView_320x240::createTripPage(void)
           +{
           +    tripPage = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
@@ -2165,6 +2554,7 @@ jobs:
           +                THIS->updateWeather();
           +                THIS->updateSd();
           +                THIS->updateTrip();
+          +                THIS->updateGps();
           +                THIS->updatePages();
           +                THIS->syncUnread();
           +            }
@@ -2368,6 +2758,7 @@ jobs:
           +    createWeather();
           +    createSdPage();
           +    createTripPage();
+          +    createGpsPage();
           +    createQuickPanel();
           +}
           +
@@ -2419,7 +2810,9 @@ jobs:
           +{
           +    const int card = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
           +    lv_obj_t *const targets[] = {objects.messages_button, objects.nodes_button, objects.map_button, objects.settings_button};
-          +    if (card < 4)
+          +    if (card == 2)
+          +        THIS->openGpsPage();
+          +    else if (card < 4)
           +        lv_obj_send_event(targets[card], LV_EVENT_CLICKED, NULL);
           +    else if (card == 4)
           +        THIS->openMusicPlayer();
@@ -2438,6 +2831,14 @@ jobs:
           +// once a second: values on the visible page
           +void TFTView_320x240::updatePages(void)
           +{
+          +#if defined(ARDUINO_ARCH_ESP32)
+          +    static uint32_t seconds = 0;
+          +    if (++seconds % 60 == 0)
+          +        ILOG_INFO("Memory: %u bytes of internal RAM free, largest block %u, lowest so far %u",
+          +                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          +                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          +                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+          +#endif
           +    if (!lv_obj_has_flag(objects.home_panel, LV_OBJ_FLAG_HIDDEN)) {
           +        char clock[16] = "--:--";
           +        char date[24] = "";
@@ -3025,7 +3426,7 @@ jobs:
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
            {
                uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +7253,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +7625,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -3033,7 +3434,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +7264,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +7636,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -3041,7 +3442,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +7617,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +7989,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -3055,7 +3456,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +7965,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +8337,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -3081,7 +3482,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +8015,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +8387,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -3089,7 +3490,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,19 +8023,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,19 +8395,24 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -3119,7 +3520,7 @@ jobs:
                lv_obj_set_height(textLabel, LV_SIZE_CONTENT);
                lv_obj_set_y(textLabel, 0);
                lv_obj_set_align(textLabel, entry.sent ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID);
-          @@ -6189,10 +8052,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +8424,19 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -3140,7 +3541,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +8114,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +8486,14 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -3155,7 +3556,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +8451,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +8823,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -3181,7 +3582,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +8513,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +8885,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -3189,7 +3590,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +8993,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +9365,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -3197,7 +3598,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +9182,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +9554,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -3221,7 +3622,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +9207,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +9579,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -3238,7 +3639,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7865,7 +9780,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +10152,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -3247,7 +3648,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +9800,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +10172,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -3256,7 +3657,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7948,14 +9863,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7948,14 +10235,29 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                // place message into container
                newMessage(from, container, ch, buf);
            
@@ -3287,7 +3688,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +9924,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +10296,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -3296,7 +3697,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +10015,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +10387,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -3305,7 +3706,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +10024,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +10396,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -3315,7 +3716,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +10080,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +10452,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -3352,7 +3753,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8286,6 +10249,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +10621,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -3364,7 +3765,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +11022,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +11394,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -4501,12 +4902,25 @@ jobs:
                CallbackObserver<AudioThread, void *> mp3SleepObserver =
                    CallbackObserver<AudioThread, void *>(this, &AudioThread::mp3SleepCb);
            
+          diff --git a/src/GPSStatus.h b/src/GPSStatus.h
+          index e9f7325..c045a8e 100644
+          --- a/src/GPSStatus.h
+          +++ b/src/GPSStatus.h
+          @@ -86,6 +86,8 @@ class GPSStatus : public Status
+           
+               uint32_t getHeading() const { return p.ground_track; }
+           
+          +    uint32_t getGroundSpeed() const { return p.ground_speed; }
+          +
+               uint32_t getNumSatellites() const { return p.sats_in_view; }
+           
+               /// Return millis() when the last GPS fix occurred (0 = never)
           diff --git a/src/L2Trip.cpp b/src/L2Trip.cpp
           new file mode 100644
-          index 0000000..8590664
+          index 0000000..37f6e7f
           --- /dev/null
           +++ b/src/L2Trip.cpp
-          @@ -0,0 +1,230 @@
+          @@ -0,0 +1,257 @@
           +// Today's trip and the recording of a track to the SD card (GPX)
           +#include "L2Trip.h"
           +#include "GPSStatus.h"
@@ -4688,6 +5102,8 @@ jobs:
           +    }
           +}
           +
+          +std::atomic<uint32_t> gpsWatched{0}; // when the GPS page last asked
+          +
           +void start()
           +{
           +    // not while booting: the task's stack comes out of the RAM that mounting the SD card needs
@@ -4700,7 +5116,32 @@ jobs:
           +
           +bool l2TripRecording()
           +{
-          +    return recording;
+          +    // also while the GPS page is open: it shows live numbers
+          +    return recording || (gpsWatched && millis() - gpsWatched < 3000);
+          +}
+          +
+          +extern "C" void l2GpsGet(L2GpsInfo *info)
+          +{
+          +    gpsWatched = millis() | 1;
+          +    *info = L2GpsInfo();
+          +    if (config.position.fixed_position)
+          +        info->state = 3;
+          +    else if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED || !gpsStatus)
+          +        return;
+          +    else
+          +        info->state = gpsStatus->getHasLock() ? 2 : 1;
+          +    info->sats = gpsStatus ? gpsStatus->getNumSatellites() : 0;
+          +    if (!gpsStatus || info->state < 2)
+          +        return;
+          +    info->latitude = gpsStatus->getLatitude();
+          +    info->longitude = gpsStatus->getLongitude();
+          +    info->altitude = gpsStatus->getAltitude();
+          +    if (info->state == 2) {
+          +        info->dop = gpsStatus->getDOP();
+          +        info->speed = gpsStatus->getGroundSpeed();
+          +        info->heading = gpsStatus->getHeading() / 100000;
+          +        info->age = (millis() - gpsStatus->getLastFixMillis()) / 1000;
+          +    }
           +}
           +
           +extern "C" void l2TripGet(L2TripInfo *info)
@@ -4739,10 +5180,10 @@ jobs:
           +}
           diff --git a/src/L2Trip.h b/src/L2Trip.h
           new file mode 100644
-          index 0000000..0a87a1b
+          index 0000000..2f58a3a
           --- /dev/null
           +++ b/src/L2Trip.h
-          @@ -0,0 +1,23 @@
+          @@ -0,0 +1,35 @@
           +#pragma once
           +#include <stdint.h>
           +
@@ -4759,6 +5200,18 @@ jobs:
           +    uint32_t points;   // of the track
           +    char file[32];     // name of the track, empty until the first point
           +};
+          +// the GPS as it is now, for the GPS page; asking keeps the receiver awake for a few seconds
+          +struct L2GpsInfo {
+          +    uint8_t state; // 0 off, 1 searching, 2 fix, 3 fixed position
+          +    uint8_t sats;
+          +    uint16_t dop; // in hundredths, 0 if unknown
+          +    int32_t latitude, longitude; // degrees * 1e7
+          +    int32_t altitude;            // metres
+          +    uint16_t speed;              // km/h
+          +    uint16_t heading;            // degrees, direction of movement
+          +    uint32_t age;                // seconds since the fix
+          +};
+          +void l2GpsGet(L2GpsInfo *info);
           +void l2TripGet(L2TripInfo *info);
           +void l2TripRecord(bool on);
           +void l2TripReset(void);
