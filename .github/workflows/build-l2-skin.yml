@@ -1160,7 +1160,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..fcebdea 100644
+          index e67738a..c0e2720 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -3910,7 +3910,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +10595,36 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +10595,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -3941,13 +3941,15 @@ jobs:
           +    lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
           +    unreadByChat.erase(index);
           +    lv_obj_align(objects.chats_button_label, LV_ALIGN_TOP_LEFT, 4, 4);
-          +    lv_obj_set_style_text_font(objects.chats_button_label, &ui_font_montserrat_16, LV_PART_MAIN);
+          +    // one line only: a long node name ends in dots instead of covering the message
+          +    lv_obj_set_style_text_font(objects.chats_button_label, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
+          +    lv_obj_set_height(objects.chats_button_label, ui_font_montserrat_14.line_height);
           +    lv_obj_set_style_text_color(objects.chats_button_label, lv_color_white(), LV_PART_MAIN);
           +
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +10675,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +10677,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -3962,16 +3964,16 @@ jobs:
           +            lv_obj_set_style_pad_hor(objects.msg_popup_panel, 8, LV_PART_MAIN);
           +            lv_obj_set_align(objects.msg_popup_label, LV_ALIGN_TOP_LEFT);
           +            lv_obj_set_pos(objects.msg_popup_label, 44, 0);
-          +            lv_obj_set_size(objects.msg_popup_label, 200, 17);
+          +            lv_obj_set_size(objects.msg_popup_label, 204, ui_font_montserrat_14.line_height);
           +            lv_label_set_long_mode(objects.msg_popup_label, LV_LABEL_LONG_DOT);
           +            lv_obj_set_style_text_align(objects.msg_popup_label, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
           +            popupText = lv_label_create(objects.msg_popup_panel);
           +            lv_obj_set_align(popupText, LV_ALIGN_BOTTOM_LEFT);
           +            lv_obj_set_pos(popupText, 44, 0);
-          +            lv_obj_set_size(popupText, 200, 17);
+          +            lv_obj_set_size(popupText, 204, ui_font_montserrat_14.line_height);
           +            lv_label_set_long_mode(popupText, LV_LABEL_LONG_DOT);
-          +            lv_obj_set_style_text_font(popupText, &ui_font_montserrat_14, LV_PART_MAIN);
-          +            lv_obj_set_style_text_font(objects.msg_popup_label, &ui_font_montserrat_14, LV_PART_MAIN);
+          +            lv_obj_set_style_text_font(popupText, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
+          +            lv_obj_set_style_text_font(objects.msg_popup_label, emojiFont(&ui_font_montserrat_14), LV_PART_MAIN);
           +        }
           +        std::string body = popupMessage;
           +        for (char &c : body)
@@ -3982,7 +3984,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +10709,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +10711,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -4046,7 +4048,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +10775,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +10777,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -4055,7 +4057,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +10835,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +10837,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -4067,7 +4069,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +11608,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +11610,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
