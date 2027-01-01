@@ -327,6 +327,30 @@ jobs:
           +// true once after a download has finished; on success the result is stored in weather
           +bool take(L2Weather &weather, bool &ok);
           +} // namespace l2weather
+          diff --git a/include/comms/L2Wifi.h b/include/comms/L2Wifi.h
+          new file mode 100644
+          index 0000000..0e08e91
+          --- /dev/null
+          +++ b/include/comms/L2Wifi.h
+          @@ -0,0 +1,18 @@
+          +#pragma once
+          +#include <stdint.h>
+          +
+          +// the firmware has the same structure, see src/L2Wifi.h there
+          +extern "C" {
+          +#define L2_WIFI_NETWORKS 5
+          +struct L2WifiState {
+          +    char name[L2_WIFI_NETWORKS][33]; // the configured one comes first
+          +    uint8_t count;
+          +    int8_t connected; // index into name, -1 if none
+          +    uint8_t running;  // WiFi is on, so another network can be joined
+          +    char ip[16];
+          +    char ssid[33], psk[65]; // what is configured now, to keep the screen's copy in step
+          +};
+          +void l2WifiGet(L2WifiState *state);
+          +void l2WifiUse(const char *name);
+          +bool l2WifiForget(const char *name); // false: only possible while WiFi is on
+          +}
           diff --git a/include/graphics/DeviceGUI.h b/include/graphics/DeviceGUI.h
           index 741bcf2..1dc1731 100644
           --- a/include/graphics/DeviceGUI.h
@@ -557,14 +581,15 @@ jobs:
           +    }
           +};
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..49c6bc9 100644
+          index be3a290..4091953 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -1,4 +1,12 @@
+          @@ -1,4 +1,13 @@
            #pragma once
           +#include "graphics/view/TFT/L2TrackBack.h"
           +#include "comms/L2FileServer.h"
           +#include "comms/L2Trip.h"
+          +#include "comms/L2Wifi.h"
           +#include "comms/L2Weather.h"
           +#include <string>
           +#include <utility>
@@ -573,7 +598,7 @@ jobs:
            #include "graphics/common/ChatHistory.h"
            
            #include "graphics/common/MeshtasticView.h"
-          @@ -119,6 +127,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -119,6 +128,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                void blankScreen(bool enable) override;
                void screenSaving(bool enabled) override;
                bool isScreenLocked(void) override;
@@ -581,7 +606,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +542,195 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +543,203 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -616,6 +641,14 @@ jobs:
           +    void openTripPage(void);
           +    void updateTrip(void); // once a second
           +    lv_obj_t *tripPage = nullptr;
+          +    // remembered WiFi networks
+          +    void openWifiPage(void);
+          +    void updateWifiPage(void);
+          +    lv_obj_t *wifiPage = nullptr, *wifiList = nullptr, *wifiCount = nullptr, *wifiPower = nullptr;
+          +    lv_obj_t *wifiAsk = nullptr, *wifiAskName = nullptr;
+          +    std::vector<std::string> wifiNames;
+          +    std::string wifiChosen, wifiPending, wifiShown;
+          +    int wifiWait = 0; // seconds left to follow a change
           +    lv_obj_t *tripClock = nullptr;
           +    lv_obj_t *tripValue[6]{}; // distance, moving, average, climb, descent, elevation
           +    lv_obj_t *tripRecordText = nullptr;
@@ -1303,7 +1336,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..60a130c 100644
+          index e67738a..4ded7e7 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1618,7 +1651,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3625,209 +3836,2616 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
+          @@ -3625,209 +3836,2787 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
                }
            }
            
@@ -3243,6 +3276,176 @@ jobs:
           +    lv_label_set_long_mode(tripFooter, LV_LABEL_LONG_DOT);
           +}
           +
+          +// The remembered WiFi networks: see which one is used, switch, or forget one
+          +void TFTView_320x240::openWifiPage(void)
+          +{
+          +    if (!wifiPage) {
+          +        wifiPage = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
+          +        lv_obj_set_style_radius(wifiPage, 0, LV_PART_MAIN);
+          +        lv_obj_add_flag(wifiPage, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +
+          +        lv_obj_t *back = weatherBox(wifiPage, 6, 4, 40, 28, 0x24292f);
+          +        lv_obj_add_flag(back, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_obj_set_ext_click_area(back, 6);
+          +        lv_obj_add_event_cb(
+          +            back, [](lv_event_t *) { lv_obj_add_flag(THIS->wifiPage, LV_OBJ_FLAG_HIDDEN); }, LV_EVENT_CLICKED, NULL);
+          +        lv_label_set_text(weatherText(back, &lv_font_montserrat_20, 0x67ea94, LV_ALIGN_CENTER, 0, 0), LV_SYMBOL_LEFT);
+          +        lv_label_set_text(weatherText(wifiPage, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 56, 9), "WiFi networks");
+          +        wifiCount = weatherText(wifiPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_RIGHT, -76, 10);
+          +
+          +        // WiFi on and off, as holding the button of the classic menu does
+          +        lv_obj_t *power = weatherBox(wifiPage, 252, 4, 60, 28, 0x24292f);
+          +        lv_obj_add_flag(power, LV_OBJ_FLAG_CLICKABLE);
+          +        lv_obj_set_ext_click_area(power, 4);
+          +        wifiPower = weatherText(power, &ui_font_montserrat_14, 0x67ea94, LV_ALIGN_CENTER, 0, 0);
+          +        lv_obj_add_event_cb(
+          +            power,
+          +            [](lv_event_t *) {
+          +                lv_obj_add_flag(THIS->wifiPage, LV_OBJ_FLAG_HIDDEN);
+          +                lv_obj_send_event(objects.home_wlan_button, LV_EVENT_LONG_PRESSED, NULL);
+          +            },
+          +            LV_EVENT_CLICKED, NULL);
+          +
+          +        wifiList = weatherBox(wifiPage, 0, 38, 320, 160, 0x000000);
+          +        lv_obj_add_flag(wifiList, LV_OBJ_FLAG_SCROLLABLE);
+          +        lv_obj_set_scroll_dir(wifiList, LV_DIR_VER);
+          +
+          +        lv_label_set_text(weatherText(wifiPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_BOTTOM_MID, 0, -24),
+          +                          "Tap: connect    Hold: forget");
+          +        lv_label_set_text(weatherText(wifiPage, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_BOTTOM_MID, 0, -6),
+          +                          "Add new: Settings or phone app");
+          +
+          +        wifiAsk = weatherBox(wifiPage, 0, 0, 320, 240, 0x000000);
+          +        lv_obj_set_style_radius(wifiAsk, 0, LV_PART_MAIN);
+          +        lv_obj_set_style_bg_opa(wifiAsk, 200, LV_PART_MAIN);
+          +        lv_obj_add_flag(wifiAsk, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE));
+          +        lv_obj_t *dialog = weatherBox(wifiAsk, 30, 62, 260, 116, 0x161b22);
+          +        wifiAskName = weatherText(dialog, emojiFont(&ui_font_montserrat_16), 0xffffff, LV_ALIGN_TOP_MID, 0, 12);
+          +        lv_obj_set_width(wifiAskName, 240);
+          +        lv_obj_set_height(wifiAskName, ui_font_montserrat_16.line_height);
+          +        lv_label_set_long_mode(wifiAskName, LV_LABEL_LONG_DOT);
+          +        lv_obj_set_style_text_align(wifiAskName, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+          +        lv_label_set_text(weatherText(dialog, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_MID, 0, 36),
+          +                          "Its password will be deleted");
+          +        auto answer = [dialog](int x, uint32_t color, const char *text, lv_event_cb_t cb) {
+          +            lv_obj_t *button = weatherBox(dialog, x, 66, 112, 38, color);
+          +            lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +            lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, NULL);
+          +            lv_label_set_text(weatherText(button, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_CENTER, 0, 0), text);
+          +        };
+          +        answer(12, 0x24292f, "Cancel", [](lv_event_t *) { lv_obj_add_flag(THIS->wifiAsk, LV_OBJ_FLAG_HIDDEN); });
+          +        answer(136, 0x8b1a1a, "Forget", [](lv_event_t *) {
+          +            lv_obj_add_flag(THIS->wifiAsk, LV_OBJ_FLAG_HIDDEN);
+          +            if (!l2WifiForget(THIS->wifiChosen.c_str()))
+          +                THIS->showToast("Turn WiFi on to forget this one");
+          +            THIS->wifiWait = 10;
+          +        });
+          +    }
+          +    lv_obj_remove_flag(wifiPage, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_add_flag(wifiAsk, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(wifiPage);
+          +    wifiPending.clear();
+          +    wifiShown.clear();
+          +    updateWifiPage();
+          +}
+          +
+          +void TFTView_320x240::updateWifiPage(void)
+          +{
+          +    const bool visible = wifiPage && !lv_obj_has_flag(wifiPage, LV_OBJ_FLAG_HIDDEN);
+          +    // also a while after leaving, until a change has been carried out
+          +    if (!visible && !wifiWait)
+          +        return;
+          +    if (wifiWait)
+          +        wifiWait--;
+          +
+          +    L2WifiState state;
+          +    l2WifiGet(&state);
+          +    // keep the screen's copy of the settings in step, or a later change would bring the old network back
+          +    if (db.config.has_network) {
+          +        auto &network = db.config.network;
+          +        if (strncmp(network.wifi_ssid, state.ssid, sizeof(network.wifi_ssid)) != 0 ||
+          +            strncmp(network.wifi_psk, state.psk, sizeof(network.wifi_psk)) != 0) {
+          +            snprintf(network.wifi_ssid, sizeof(network.wifi_ssid), "%s", state.ssid);
+          +            snprintf(network.wifi_psk, sizeof(network.wifi_psk), "%s", state.psk);
+          +        }
+          +    }
+          +    if (!visible)
+          +        return;
+          +    if (state.connected >= 0 && wifiPending == state.name[state.connected])
+          +        wifiPending.clear();
+          +    if (!wifiWait)
+          +        wifiPending.clear();
+          +
+          +    // redraw only on a change, so that a press is not lost
+          +    std::string shown = std::to_string(state.running) + std::to_string(state.connected) + state.ip + wifiPending;
+          +    for (int i = 0; i < state.count; i++)
+          +        shown += std::string("\n") + state.name[i];
+          +    if (shown == wifiShown)
+          +        return;
+          +    wifiShown = shown;
+          +
+          +    lv_label_set_text_fmt(wifiCount, "%u of %u", state.count, L2_WIFI_NETWORKS);
+          +    lv_label_set_text(wifiPower, db.config.network.wifi_enabled ? "On" : "Off");
+          +    lv_obj_clean(wifiList);
+          +    wifiNames.clear();
+          +    for (int i = 0; i < state.count; i++) {
+          +        const bool used = i == state.connected;
+          +        wifiNames.emplace_back(state.name[i]);
+          +        lv_obj_t *row = weatherBox(wifiList, 8, i * 52, 304, 46, used ? 0x173d2a : 0x24292f);
+          +        if (used) {
+          +            lv_obj_set_style_border_width(row, 2, LV_PART_MAIN);
+          +            lv_obj_set_style_border_color(row, lv_color_hex(0x67ea94), LV_PART_MAIN);
+          +            lv_label_set_text(weatherText(row, &lv_font_montserrat_16, 0x67ea94, LV_ALIGN_RIGHT_MID, -12, 0), LV_SYMBOL_OK);
+          +        }
+          +        lv_label_set_text(weatherText(row, &lv_font_montserrat_20, used ? 0x67ea94 : 0x8b949e, LV_ALIGN_LEFT_MID, 10, 0),
+          +                          LV_SYMBOL_WIFI);
+          +        lv_obj_t *name = weatherText(row, emojiFont(&ui_font_montserrat_16), 0xffffff, LV_ALIGN_TOP_LEFT, 44, 3);
+          +        lv_obj_set_width(name, 224);
+          +        lv_obj_set_height(name, ui_font_montserrat_16.line_height);
+          +        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+          +        lv_label_set_text(name, state.name[i]);
+          +        lv_obj_t *about = weatherText(row, &ui_font_montserrat_14, used ? 0x67ea94 : 0x8b949e, LV_ALIGN_TOP_LEFT, 44, 22);
+          +        if (used)
+          +            lv_label_set_text_fmt(about, "Connected - %s", state.ip);
+          +        else
+          +            lv_label_set_text(about, !state.running                  ? "WiFi is off"
+          +                                     : wifiPending == state.name[i] ? "Connecting..."
+          +                                                                    : "Tap to switch");
+          +
+          +        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+          +        void *index = reinterpret_cast<void *>(static_cast<intptr_t>(i));
+          +        lv_obj_add_event_cb(
+          +            row,
+          +            [](lv_event_t *e) {
+          +                const size_t i = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
+          +                if (i >= THIS->wifiNames.size())
+          +                    return;
+          +                if (!THIS->db.config.network.wifi_enabled) {
+          +                    THIS->showToast("Turn WiFi on first");
+          +                    return;
+          +                }
+          +                l2WifiUse(THIS->wifiNames[i].c_str());
+          +                THIS->wifiPending = THIS->wifiNames[i];
+          +                THIS->wifiWait = 30;
+          +            },
+          +            LV_EVENT_SHORT_CLICKED, index);
+          +        lv_obj_add_event_cb(
+          +            row,
+          +            [](lv_event_t *e) {
+          +                const size_t i = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
+          +                if (i >= THIS->wifiNames.size())
+          +                    return;
+          +                THIS->wifiChosen = THIS->wifiNames[i];
+          +                lv_label_set_text_fmt(THIS->wifiAskName, "Forget %s?", THIS->wifiChosen.c_str());
+          +                lv_obj_remove_flag(THIS->wifiAsk, LV_OBJ_FLAG_HIDDEN);
+          +            },
+          +            LV_EVENT_LONG_PRESSED, index);
+          +    }
+          +    if (!state.count)
+          +        lv_label_set_text(weatherText(wifiList, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_CENTER, 0, 0),
+          +                          "No network saved yet");
+          +}
+          +
           +void TFTView_320x240::openTripPage(void)
           +{
           +    lv_obj_remove_flag(tripPage, LV_OBJ_FLAG_HIDDEN);
@@ -3365,6 +3568,7 @@ jobs:
           +                THIS->updateGps();
           +                THIS->updatePages();
           +                THIS->syncUnread();
+          +                THIS->updateWifiPage();
           +            }
           +        },
           +        50, NULL);
@@ -3633,8 +3837,8 @@ jobs:
           +        THIS->openSdPage();
           +    else if (card == 9)
           +        THIS->openTripPage();
-          +    else // same action as holding the WiFi button of the classic menu
-          +        lv_obj_send_event(objects.home_wlan_button, LV_EVENT_LONG_PRESSED, NULL);
+          +    else
+          +        THIS->openWifiPage();
           +}
           +
           +// once a second: values on the visible page
@@ -4399,7 +4603,7 @@ jobs:
            }
            
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
-          @@ -5419,6 +8037,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +8208,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -4407,7 +4611,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +8048,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +8219,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -4415,7 +4619,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +8401,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +8572,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -4429,7 +4633,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +8749,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +8920,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -4455,7 +4659,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +8799,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +8970,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -4463,7 +4667,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,22 +8807,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,22 +8978,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -4514,7 +4718,7 @@ jobs:
                lv_obj_add_flag(textLabel, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE |
                                                         LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_label_set_text(textLabel, buf);
-          @@ -6189,10 +8852,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +9023,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -4592,7 +4796,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +8971,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +9142,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -4608,7 +4812,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +9309,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +9480,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -4634,7 +4838,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +9371,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +9542,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -4642,7 +4846,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +9851,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +10022,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -4650,7 +4854,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +10040,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +10211,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -4674,7 +4878,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +10065,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +10236,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -4691,7 +4895,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7714,7 +10487,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
+          @@ -7714,7 +10658,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
                    std::tm date_tm{};
                    localtime_r(&local, &date_tm);
                    if (!update)
@@ -4700,7 +4904,7 @@ jobs:
                    else
                        return strftime(buf, 20, "%R\n", &date_tm);
                } else
-          @@ -7865,7 +10638,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +10809,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -4709,7 +4913,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +10658,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +10829,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -4718,7 +4922,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7918,20 +10691,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7918,20 +10862,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                GroupGuard group_guard(defaultPanelGroup);
            
                ILOG_DEBUG("newMessage: from:0x%08x, to:0x%08x, ch:%d, time:%d", from, to, ch, msgTime);
@@ -4743,7 +4947,7 @@ jobs:
                    container = channelGroup[ch];
                } else { // message for us
                    container = messages[from];
-          @@ -7942,20 +10706,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7942,20 +10877,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                    container = newMessageContainer(from, to, ch);
                }
            
@@ -4798,7 +5002,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +10789,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +10960,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -4807,7 +5011,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +10880,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +11051,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -4816,7 +5020,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +10889,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +11060,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -4826,7 +5030,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +10945,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +11116,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -4865,7 +5069,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +11027,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +11198,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -4900,7 +5104,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +11061,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +11232,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -4964,7 +5168,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +11127,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +11298,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -4973,7 +5177,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +11187,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +11358,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -4985,7 +5189,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +11960,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +12131,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -6658,6 +6862,30 @@ jobs:
           +        version++;
           +    }
           +};
+          diff --git a/src/L2Wifi.h b/src/L2Wifi.h
+          new file mode 100644
+          index 0000000..c0db4db
+          --- /dev/null
+          +++ b/src/L2Wifi.h
+          @@ -0,0 +1,18 @@
+          +#pragma once
+          +#include <stdint.h>
+          +
+          +// the screen has the same structure, see include/comms/L2Wifi.h there
+          +extern "C" {
+          +#define L2_WIFI_NETWORKS 5
+          +struct L2WifiState {
+          +    char name[L2_WIFI_NETWORKS][33]; // the configured one comes first
+          +    uint8_t count;
+          +    int8_t connected; // index into name, -1 if none
+          +    uint8_t running;  // WiFi is on, so another network can be joined
+          +    char ip[16];
+          +    char ssid[33], psk[65]; // what is configured now, to keep the screen's copy in step
+          +};
+          +void l2WifiGet(L2WifiState *state);
+          +void l2WifiUse(const char *name);
+          +bool l2WifiForget(const char *name); // false: only possible while WiFi is on
+          +}
           diff --git a/src/gps/GPS.cpp b/src/gps/GPS.cpp
           index 82b7ab0..ed0f31e 100644
           --- a/src/gps/GPS.cpp
@@ -6701,6 +6929,178 @@ jobs:
            
                    // 1. Got a time for the first time this cycle. lookForTime() keeps refining the RTC after that.
                    const bool hadTime = gotTime;
+          diff --git a/src/mesh/wifi/WiFiAPClient.cpp b/src/mesh/wifi/WiFiAPClient.cpp
+          index 578e773..7393548 100644
+          --- a/src/mesh/wifi/WiFiAPClient.cpp
+          +++ b/src/mesh/wifi/WiFiAPClient.cpp
+          @@ -2,6 +2,7 @@
+           #include "configuration.h"
+           #if HAS_WIFI
+           #include "FSCommon.h"
+          +#include "L2Wifi.h"
+           #include "NodeDB.h"
+           #include "SPILock.h"
+           #include "concurrency/Periodic.h"
+          @@ -292,7 +293,8 @@ static void rememberWifi()
+               SavedWifi current = {};
+               strncpy(current.ssid, config.network.wifi_ssid, sizeof(current.ssid) - 1);
+               strncpy(current.psk, config.network.wifi_psk, sizeof(current.psk) - 1);
+          -    if (savedWifiCount && strcmp(savedWifi[0].ssid, current.ssid) == 0 && strcmp(savedWifi[0].psk, current.psk) == 0)
+          +    if (!current.ssid[0] ||
+          +        (savedWifiCount && strcmp(savedWifi[0].ssid, current.ssid) == 0 && strcmp(savedWifi[0].psk, current.psk) == 0))
+                   return;
+           
+               // move or add it to the front; the oldest one drops out when the list is full
+          @@ -316,8 +318,149 @@ static void rememberWifi()
+           #endif
+           }
+           
+          +// The list as stored, read into `list`. Returns how many.
+          +static int readWifiList(SavedWifi *list)
+          +{
+          +    int count = 0;
+          +#ifdef FSCom
+          +    concurrency::LockGuard guard(spiLock);
+          +    auto in = FSCom.open(savedWifiFile, FILE_O_READ);
+          +    if (in) {
+          +        while (count < MAX_SAVED_WIFI && in.read(reinterpret_cast<uint8_t *>(&list[count]), sizeof(SavedWifi)) == sizeof(SavedWifi)) {
+          +            list[count].ssid[sizeof(list[count].ssid) - 1] = 0;
+          +            list[count].psk[sizeof(list[count].psk) - 1] = 0;
+          +            count++;
+          +        }
+          +        in.close();
+          +    }
+          +#endif
+          +    return count;
+          +}
+          +
+          +static void writeWifiList(const SavedWifi *list, int count)
+          +{
+          +#ifdef FSCom
+          +    concurrency::LockGuard guard(spiLock);
+          +    auto out = FSCom.open(savedWifiFile, FILE_O_WRITE);
+          +    if (out) {
+          +        out.write(reinterpret_cast<const uint8_t *>(list), count * sizeof(SavedWifi));
+          +        out.close();
+          +    }
+          +#endif
+          +}
+          +
+          +static int findWifi(const SavedWifi *list, int count, const char *name)
+          +{
+          +    for (int i = 0; i < count; i++)
+          +        if (strcmp(list[i].ssid, name) == 0)
+          +            return i;
+          +    return -1;
+          +}
+          +
+          +// what the screen asked for, carried out by the WiFi thread
+          +static char wifiRequest[sizeof(config.network.wifi_ssid)];
+          +static volatile uint8_t wifiRequestKind = 0; // 1 use, 2 forget
+          +
+          +static void configureWifi(const SavedWifi *network)
+          +{
+          +    memset(config.network.wifi_ssid, 0, sizeof(config.network.wifi_ssid));
+          +    memset(config.network.wifi_psk, 0, sizeof(config.network.wifi_psk));
+          +    if (network) {
+          +        strncpy(config.network.wifi_ssid, network->ssid, sizeof(config.network.wifi_ssid) - 1);
+          +        strncpy(config.network.wifi_psk, network->psk, sizeof(config.network.wifi_psk) - 1);
+          +    }
+          +    nodeDB->saveToDisk(SEGMENT_CONFIG);
+          +}
+          +
+          +static void applyWifiRequest()
+          +{
+          +    const uint8_t kind = wifiRequestKind;
+          +    if (!kind)
+          +        return;
+          +    rememberWifi(); // the list in memory as stored
+          +    const int at = findWifi(savedWifi, savedWifiCount, wifiRequest);
+          +    wifiRequestKind = 0;
+          +    if (at < 0)
+          +        return;
+          +    const bool inUse = WiFi.isConnected() && strcmp(WiFi.SSID().c_str(), savedWifi[at].ssid) == 0;
+          +    if (kind == 1) {
+          +        const SavedWifi chosen = savedWifi[at];
+          +        configureWifi(&chosen);
+          +        rememberWifi(); // moves it to the front
+          +        needReconnect = !inUse;
+          +    } else {
+          +        const bool configured = strcmp(config.network.wifi_ssid, savedWifi[at].ssid) == 0;
+          +        for (int i = at; i + 1 < savedWifiCount; i++)
+          +            savedWifi[i] = savedWifi[i + 1];
+          +        savedWifiCount--;
+          +        writeWifiList(savedWifi, savedWifiCount);
+          +        if (configured)
+          +            configureWifi(savedWifiCount ? &savedWifi[0] : nullptr);
+          +        if (inUse) {
+          +            needReconnect = savedWifiCount > 0;
+          +            if (!savedWifiCount)
+          +                WiFi.disconnect(false, true);
+          +        }
+          +    }
+          +    savedWifiCurrent = 0;
+          +    savedWifiTried = false;
+          +}
+          +
+          +extern "C" void l2WifiGet(L2WifiState *state)
+          +{
+          +    *state = L2WifiState();
+          +    state->connected = -1;
+          +    state->running = wifiReconnect != nullptr && config.network.wifi_enabled;
+          +    strncpy(state->ssid, config.network.wifi_ssid, sizeof(state->ssid) - 1);
+          +    strncpy(state->psk, config.network.wifi_psk, sizeof(state->psk) - 1);
+          +
+          +    SavedWifi list[MAX_SAVED_WIFI];
+          +    const int count = readWifiList(list);
+          +    // one entered while WiFi was off is not stored yet
+          +    if (state->ssid[0] && findWifi(list, count, state->ssid) < 0)
+          +        strncpy(state->name[state->count++], state->ssid, sizeof(state->name[0]) - 1);
+          +    for (int i = 0; i < count && state->count < L2_WIFI_NETWORKS; i++)
+          +        strncpy(state->name[state->count++], list[i].ssid, sizeof(state->name[0]) - 1);
+          +
+          +    if (WiFi.isConnected()) {
+          +        const String joined = WiFi.SSID();
+          +        for (int i = 0; i < state->count; i++)
+          +            if (joined == state->name[i])
+          +                state->connected = i;
+          +        strncpy(state->ip, WiFi.localIP().toString().c_str(), sizeof(state->ip) - 1);
+          +    }
+          +}
+          +
+          +extern "C" void l2WifiUse(const char *name)
+          +{
+          +    strncpy(wifiRequest, name, sizeof(wifiRequest) - 1);
+          +    wifiRequestKind = 1;
+          +}
+          +
+          +extern "C" bool l2WifiForget(const char *name)
+          +{
+          +    if (wifiReconnect) {
+          +        strncpy(wifiRequest, name, sizeof(wifiRequest) - 1);
+          +        wifiRequestKind = 2;
+          +        return true;
+          +    }
+          +    // no WiFi thread: only the list, not the settings
+          +    if (strcmp(config.network.wifi_ssid, name) == 0)
+          +        return false;
+          +    SavedWifi list[MAX_SAVED_WIFI];
+          +    int count = readWifiList(list);
+          +    const int at = findWifi(list, count, name);
+          +    if (at >= 0) {
+          +        for (int i = at; i + 1 < count; i++)
+          +            list[i] = list[i + 1];
+          +        writeWifiList(list, count - 1);
+          +    }
+          +    return true;
+          +}
+          +
+           static int32_t reconnectWiFi()
+           {
+          +    applyWifiRequest();
+               if (config.network.wifi_enabled && needReconnect && savedWifiCount > 1) {
+                   // the last attempt did not connect, so move on to the next network
+                   if (savedWifiTried)
           TRIP_PATCH_END
           git apply --whitespace=nowarn "$RUNNER_TEMP/trip.patch"
 
