@@ -1336,7 +1336,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..4ded7e7 100644
+          index e67738a..cb750e8 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1651,7 +1651,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3625,209 +3836,2787 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
+          @@ -3625,209 +3836,2786 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
                }
            }
            
@@ -3723,8 +3723,7 @@ jobs:
           +        const int place = places[i];
           +        lv_obj_align(card, place % 2 ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, place % 2 ? -4 : 4, 62 + (place / 2) * 54);
           +        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
-          +        // WiFi restarts the device, so it needs a long press
-          +        lv_obj_add_event_cb(card, ui_event_homeCard, i == 6 ? LV_EVENT_LONG_PRESSED : LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
+          +        lv_obj_add_event_cb(card, ui_event_homeCard, LV_EVENT_CLICKED, reinterpret_cast<void *>(static_cast<uintptr_t>(i)));
           +        lv_obj_t *title = text(card, &ui_font_montserrat_14, 0x67ea94);
           +        lv_label_set_text(title, titles[i]);
           +        lv_obj_set_pos(title, 8, 4);
@@ -4603,7 +4602,7 @@ jobs:
            }
            
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
-          @@ -5419,6 +8208,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +8207,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -4611,7 +4610,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +8219,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +8218,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -4619,7 +4618,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +8572,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +8571,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -4633,7 +4632,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +8920,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +8919,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -4659,7 +4658,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +8970,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +8969,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -4667,7 +4666,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,22 +8978,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,22 +8977,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -4718,7 +4717,7 @@ jobs:
                lv_obj_add_flag(textLabel, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE |
                                                         LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_label_set_text(textLabel, buf);
-          @@ -6189,10 +9023,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +9022,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -4796,7 +4795,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +9142,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +9141,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -4812,7 +4811,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +9480,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +9479,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -4838,7 +4837,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +9542,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +9541,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -4846,7 +4845,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +10022,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +10021,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -4854,7 +4853,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +10211,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +10210,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -4878,7 +4877,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +10236,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +10235,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -4895,7 +4894,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7714,7 +10658,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
+          @@ -7714,7 +10657,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
                    std::tm date_tm{};
                    localtime_r(&local, &date_tm);
                    if (!update)
@@ -4904,7 +4903,7 @@ jobs:
                    else
                        return strftime(buf, 20, "%R\n", &date_tm);
                } else
-          @@ -7865,7 +10809,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +10808,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -4913,7 +4912,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +10829,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +10828,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -4922,7 +4921,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7918,20 +10862,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7918,20 +10861,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                GroupGuard group_guard(defaultPanelGroup);
            
                ILOG_DEBUG("newMessage: from:0x%08x, to:0x%08x, ch:%d, time:%d", from, to, ch, msgTime);
@@ -4947,7 +4946,7 @@ jobs:
                    container = channelGroup[ch];
                } else { // message for us
                    container = messages[from];
-          @@ -7942,20 +10877,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7942,20 +10876,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                    container = newMessageContainer(from, to, ch);
                }
            
@@ -5002,7 +5001,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +10960,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +10959,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -5011,7 +5010,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +11051,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +11050,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -5020,7 +5019,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +11060,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +11059,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -5030,7 +5029,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +11116,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +11115,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -5069,7 +5068,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +11198,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +11197,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -5104,7 +5103,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +11232,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +11231,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -5168,7 +5167,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +11298,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +11297,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -5177,7 +5176,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +11358,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +11357,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -5189,7 +5188,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +12131,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +12130,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -6930,7 +6929,7 @@ jobs:
                    // 1. Got a time for the first time this cycle. lookForTime() keeps refining the RTC after that.
                    const bool hadTime = gotTime;
           diff --git a/src/mesh/wifi/WiFiAPClient.cpp b/src/mesh/wifi/WiFiAPClient.cpp
-          index 578e773..7393548 100644
+          index 578e773..46f428b 100644
           --- a/src/mesh/wifi/WiFiAPClient.cpp
           +++ b/src/mesh/wifi/WiFiAPClient.cpp
           @@ -2,6 +2,7 @@
@@ -6951,7 +6950,7 @@ jobs:
                    return;
            
                // move or add it to the front; the oldest one drops out when the list is full
-          @@ -316,8 +318,149 @@ static void rememberWifi()
+          @@ -316,6 +318,157 @@ static void rememberWifi()
            #endif
            }
            
@@ -7095,12 +7094,28 @@ jobs:
           +    return true;
           +}
           +
+          +// reconnectWiFi sleeps for minutes while connected, so requests of the screen have their own thread
+          +static int32_t pollWifiRequest()
+          +{
+          +    if (wifiRequestKind) {
+          +        applyWifiRequest();
+          +        if (needReconnect)
+          +            wifiReconnect->setIntervalFromNow(0);
+          +    }
+          +    return 500;
+          +}
+          +
            static int32_t reconnectWiFi()
            {
-          +    applyWifiRequest();
                if (config.network.wifi_enabled && needReconnect && savedWifiCount > 1) {
-                   // the last attempt did not connect, so move on to the next network
-                   if (savedWifiTried)
+          @@ -512,6 +665,7 @@ bool initWifi()
+                       rememberWifi();
+                       LOG_DEBUG("JOINING WIFI soon: ssid=%s", wifiName);
+                       wifiReconnect = new Periodic("WifiConnect", reconnectWiFi);
+          +            new Periodic("WifiChoice", pollWifiRequest);
+                   }
+                   return true;
+               } else {
           TRIP_PATCH_END
           git apply --whitespace=nowarn "$RUNNER_TEMP/trip.patch"
 
