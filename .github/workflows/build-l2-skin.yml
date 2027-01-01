@@ -374,10 +374,10 @@ jobs:
                // called to inform view to do screen blanking
                virtual void blankScreen(bool enable) {}
           diff --git a/include/graphics/common/ChatHistory.h b/include/graphics/common/ChatHistory.h
-          index 75bfe61..6880c2b 100644
+          index 75bfe61..2142f9a 100644
           --- a/include/graphics/common/ChatHistory.h
           +++ b/include/graphics/common/ChatHistory.h
-          @@ -15,6 +15,9 @@ class ChatHistory
+          @@ -15,9 +15,12 @@ class ChatHistory
                    uint32_t requestId = 0;
                    LogMessage::MsgStatus status = LogMessage::eNone;
                    bool sent = false;
@@ -385,8 +385,13 @@ jobs:
           +        std::string quote;
           +        std::string reactions;
                };
-               static constexpr size_t window = 100;
-               static constexpr size_t step = 25;
+          -    static constexpr size_t window = 100;
+          -    static constexpr size_t step = 25;
+          +    static constexpr size_t window = 30; // drawn anew at every opening: 100 took seconds
+          +    static constexpr size_t step = 15;
+           
+               void append(Entry entry, bool follow)
+               {
           @@ -59,6 +62,16 @@ class ChatHistory
                    }
                }
