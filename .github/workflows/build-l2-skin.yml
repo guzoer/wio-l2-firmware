@@ -424,12 +424,145 @@ jobs:
                bool needsRedraw = false;
                bool redrawCompleted = true;
                bool locked = false; // map follows GPS location
+          diff --git a/include/graphics/view/TFT/L2TrackBack.h b/include/graphics/view/TFT/L2TrackBack.h
+          new file mode 100644
+          index 0000000..acd2daa
+          --- /dev/null
+          +++ b/include/graphics/view/TFT/L2TrackBack.h
+          @@ -0,0 +1,126 @@
+          +#pragma once
+          +// Follows a recorded trail from where you are back to its first point
+          +#include <math.h>
+          +#include <stddef.h>
+          +#include <stdint.h>
+          +#include <vector>
+          +
+          +class L2TrackBack
+          +{
+          +  public:
+          +    static constexpr double c_reached = 20;  // metres: this point is done
+          +    static constexpr double c_offRoute = 40; // metres from the trail
+          +    static constexpr size_t c_skip = 8;      // points looked ahead, for short cuts
+          +
+          +    std::vector<int32_t> path; // latitude, longitude * 1e7, in the order recorded
+          +    size_t next = 0;           // the point to walk to, counting down to 0
+          +    double off = 0;            // metres from the trail
+          +    double remaining = 0;      // metres to the start
+          +    double bearing = 0;        // degrees from north to where to walk
+          +
+          +    bool active() const { return path.size() >= 4; }
+          +    void stop() { std::vector<int32_t>().swap(path); }
+          +
+          +    void start(const int32_t *points, size_t count, int32_t lat, int32_t lon)
+          +    {
+          +        path.assign(points, points + 2 * count);
+          +        // the newest point close by; a loop may pass the start and the end at the same place
+          +        size_t best = 0;
+          +        double nearest = 1e12;
+          +        for (size_t i = count; i-- > 0;) {
+          +            const double d = distance(i, lat, lon);
+          +            if (d < nearest) {
+          +                nearest = d;
+          +                best = i;
+          +            }
+          +            if (d < 30)
+          +                break;
+          +        }
+          +        next = best;
+          +        update(lat, lon);
+          +    }
+          +
+          +    // true when the start has been reached
+          +    bool update(int32_t lat, int32_t lon)
+          +    {
+          +        if (!active())
+          +            return false;
+          +        const size_t count = path.size() / 2;
+          +        const size_t low = next > c_skip ? next - c_skip : 0;
+          +        for (size_t i = low; i <= next; i++) {
+          +            if (distance(i, lat, lon) < c_reached) {
+          +                next = i ? i - 1 : 0;
+          +                break;
+          +            }
+          +        }
+          +        // distance to the trail around the current place
+          +        size_t segment = next;
+          +        off = toTrail(low, next + c_skip < count ? next + c_skip : count - 1, lat, lon, segment);
+          +        if (off > c_offRoute) {
+          +            // maybe the trail has been joined again much further on
+          +            size_t joined = next;
+          +            const double d = toTrail(0, next, lat, lon, joined);
+          +            if (d < c_reached) {
+          +                next = joined;
+          +                off = d;
+          +            }
+          +        }
+          +        const double start = distance(0, lat, lon);
+          +        if (next == 0 && start < c_reached)
+          +            return true;
+          +
+          +        remaining = distance(next, lat, lon);
+          +        for (size_t i = next; i > 0; i--)
+          +            remaining += between(path[2 * i], path[2 * i + 1], path[2 * i - 2], path[2 * i - 1]);
+          +
+          +        // off the trail: back to it first
+          +        const size_t goal = off > c_offRoute ? segment : next;
+          +        double east, north;
+          +        offset(lat, lon, path[2 * goal], path[2 * goal + 1], east, north);
+          +        bearing = atan2(east, north) * 180 / c_pi;
+          +        if (bearing < 0)
+          +            bearing += 360;
+          +        return false;
+          +    }
+          +
+          +    static double between(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
+          +    {
+          +        double east, north;
+          +        offset(lat1, lon1, lat2, lon2, east, north);
+          +        return sqrt(east * east + north * north);
+          +    }
+          +
+          +  private:
+          +    static constexpr double c_pi = 3.14159265358979323846;
+          +
+          +    // metres east and north from the first place to the second
+          +    static void offset(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2, double &east, double &north)
+          +    {
+          +        const double perUnit = 6371000 * c_pi / 180 * 1e-7;
+          +        north = (static_cast<double>(lat2) - lat1) * perUnit;
+          +        east = (static_cast<double>(lon2) - lon1) * perUnit * cos(lat1 * 1e-7 * c_pi / 180);
+          +    }
+          +
+          +    double distance(size_t i, int32_t lat, int32_t lon) const { return between(lat, lon, path[2 * i], path[2 * i + 1]); }
+          +
+          +    // shortest distance to the trail between two points; `end` gets the lower point of that piece
+          +    double toTrail(size_t first, size_t last, int32_t lat, int32_t lon, size_t &end) const
+          +    {
+          +        double best = distance(first, lat, lon);
+          +        end = first;
+          +        for (size_t i = first; i < last; i++) {
+          +            double ax, ay, bx, by;
+          +            offset(lat, lon, path[2 * i], path[2 * i + 1], ax, ay);
+          +            offset(lat, lon, path[2 * i + 2], path[2 * i + 3], bx, by);
+          +            const double dx = bx - ax, dy = by - ay, length = dx * dx + dy * dy;
+          +            double t = length > 0 ? -(ax * dx + ay * dy) / length : 0;
+          +            t = t < 0 ? 0 : t > 1 ? 1 : t;
+          +            const double x = ax + t * dx, y = ay + t * dy, d = sqrt(x * x + y * y);
+          +            if (d < best) {
+          +                best = d;
+          +                end = i;
+          +            }
+          +        }
+          +        return best;
+          +    }
+          +};
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..46ef25f 100644
+          index be3a290..49c6bc9 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
-          @@ -1,4 +1,11 @@
+          @@ -1,4 +1,12 @@
            #pragma once
+          +#include "graphics/view/TFT/L2TrackBack.h"
           +#include "comms/L2FileServer.h"
           +#include "comms/L2Trip.h"
           +#include "comms/L2Weather.h"
@@ -440,7 +573,7 @@ jobs:
            #include "graphics/common/ChatHistory.h"
            
            #include "graphics/common/MeshtasticView.h"
-          @@ -119,6 +126,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -119,6 +127,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                void blankScreen(bool enable) override;
                void screenSaving(bool enabled) override;
                bool isScreenLocked(void) override;
@@ -448,7 +581,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +541,185 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +542,195 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -509,6 +642,16 @@ jobs:
           +    void createMapTools(void);
           +    void updateMapTools(void); // twice a second while the map is shown
           +    void drawMapTrack(void);
+          +    void toggleTrackBack(void);
+          +    void stopTrackBack(void);
+          +    void updateTrackBack(void);
+          +    void drawTrackBack(void);
+          +    L2TrackBack trackBack;
+          +    int32_t backLat = 0, backLon = 0;
+          +    lv_obj_t *mapBackText = nullptr, *mapBackLine = nullptr, *mapStartDot = nullptr;
+          +    lv_obj_t *mapBackBox = nullptr, *mapBackArrow = nullptr, *mapBackDistance = nullptr, *mapBackTurn = nullptr;
+          +    lv_point_precise_t backArrow[5] = {};
+          +    std::vector<lv_point_precise_t> backLine;
           +    lv_obj_t *mapTrack = nullptr;
           +    lv_obj_t *mapRec = nullptr; // "REC 464 m"
           +    lv_obj_t *mapMenu = nullptr;
@@ -1160,7 +1303,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..eafbb27 100644
+          index e67738a..60a130c 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1184,7 +1327,7 @@ jobs:
            #if defined(ARCH_PORTDUINO)
            #include "PortduinoFS.h"
            fs::FS &fileSystem = PortduinoFS;
-          @@ -156,6 +163,202 @@ enum ScrollDirection {
+          @@ -156,6 +163,210 @@ enum ScrollDirection {
            
            extern const char *firmware_version;
            
@@ -1290,6 +1433,14 @@ jobs:
           +    return gap >= 0 && gap <= 5;
           +}
           +
+          +// DOP (in hundredths) of a position too poor for the trip, 0 otherwise
+          +static unsigned weakDop(void)
+          +{
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    return gps.state == 2 && gps.dop >= 800 ? gps.dop : 0;
+          +}
+          +
           +const void *colorGlyph(const lv_font_t *font, uint32_t unicode, uint32_t, int32_t *offsetY, void *)
           +{
           +    const lv_image_dsc_t *image = l2ColorEmoji(unicode);
@@ -1387,7 +1538,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::gui = nullptr;
            lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
            uint32_t TFTView_320x240::currentNode = 0;
-          @@ -359,6 +562,21 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
+          @@ -359,6 +570,21 @@ uint8_t TFTView_320x240::nodeHopLimit(NodeId id, int8_t unknownHops) const
                return hopsAway < db.config.lora.hop_limit ? hopsAway + 1 : hopsAway;
            }
            
@@ -1409,7 +1560,7 @@ jobs:
            TFTView_320x240 *TFTView_320x240::instance(void)
            {
                if (!gui) {
-          @@ -1208,6 +1426,7 @@ void TFTView_320x240::apply_hotfix(void)
+          @@ -1208,6 +1434,7 @@ void TFTView_320x240::apply_hotfix(void)
                    }
                }
            
@@ -1417,7 +1568,7 @@ jobs:
                NavigationPanelLayout::configure(objects.button_panel,
                                                 {objects.home_button, objects.nodes_button, objects.groups_button, objects.messages_button,
                                                  objects.map_button, objects.settings_button},
-          @@ -1502,6 +1721,11 @@ void TFTView_320x240::ui_events_init(void)
+          @@ -1502,6 +1729,11 @@ void TFTView_320x240::ui_events_init(void)
                lv_obj_add_event_cb(objects.keyboard, kbdRememberSelection, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
                lv_obj_add_event_cb(objects.keyboard, ui_event_Keyboard, LV_EVENT_KEY, this);
                lv_obj_add_event_cb(objects.keyboard_button_0, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)0);
@@ -1429,7 +1580,7 @@ jobs:
                lv_obj_add_event_cb(objects.keyboard_button_1, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)1);
                lv_obj_add_event_cb(objects.keyboard_button_2, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)2);
                lv_obj_add_event_cb(objects.keyboard_button_3, ui_event_KeyboardButton, LV_EVENT_CLICKED, (void *)3);
-          @@ -2839,35 +3063,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
+          @@ -2839,35 +3071,14 @@ void TFTView_320x240::ui_event_Keyboard(lv_event_t *e)
                    lv_obj_t *kb = lv_event_get_target_obj(e);
                    uint32_t btn_id = lv_keyboard_get_selected_button(kb);
            
@@ -1467,10 +1618,216 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3830,6 +4033,2240 @@ void TFTView_320x240::showUrlInputArea(bool show)
+          @@ -3625,209 +3836,2616 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
                }
            }
            
+          -void TFTView_320x240::ui_event_zoomSlider(lv_event_t *e)
+          +void TFTView_320x240::ui_event_zoomSlider(lv_event_t *e)
+          +{
+          +    THIS->map->setZoom(lv_slider_get_value(objects.zoom_slider));
+          +    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          +}
+          +
+          +void TFTView_320x240::ui_event_zoomIn(lv_event_t *e)
+          +{
+          +    THIS->map->setZoom(MapTileSettings::getZoomLevel() + 1);
+          +    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          +}
+          +
+          +void TFTView_320x240::ui_event_zoomOut(lv_event_t *e)
+          +{
+          +    THIS->map->setZoom(MapTileSettings::getZoomLevel() - 1);
+          +    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          +}
+          +
+          +/**
+          + * Two-finger pinch/spread: one zoom level per PINCH_ZOOM_STEP change of the finger distance
+          + */
+          +void TFTView_320x240::ui_event_mapPinch(lv_event_t *e)
+          +{
+          +#if LV_USE_GESTURE_RECOGNITION
+          +    static int applied = 0; // levels already zoomed during the ongoing pinch
+          +    lv_indev_gesture_state_t state = lv_event_get_gesture_state(e, LV_INDEV_GESTURE_PINCH);
+          +    float scale = lv_event_get_pinch_scale(e);
+          +    if (!THIS->map || scale <= 0.0f)
+          +        return;
+          +
+          +    int levels = (int)floorf(fabsf(logf(scale)) / logf(PINCH_ZOOM_STEP));
+          +    if (scale < 1.0f)
+          +        levels = -levels;
+          +
+          +    bool ended = state == LV_INDEV_GESTURE_STATE_ENDED;
+          +#ifdef DEBUG_TOUCH_GESTURE
+          +    ILOG_DEBUG("mapPinch state=%d scale=%.2f levels=%d applied=%d zoom=%d redrawComplete=%d", state, scale, levels, applied,
+          +               MapTileSettings::getZoomLevel(), THIS->map->redrawComplete());
+          +#endif
+          +    if (levels != applied && (ended || THIS->map->redrawComplete())) {
+          +        THIS->map->setZoom(MapTileSettings::getZoomLevel() + levels - applied);
+          +        THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          +        applied = levels;
+          +    }
+          +    if (ended) {
+          +        applied = 0;
+          +        // swallow the click the release would otherwise send to the first finger's object
+          +        lv_indev_reset((lv_indev_t *)lv_event_get_param(e), NULL);
+          +    }
+          +#endif
+          +}
+          +
+          +void TFTView_320x240::ui_event_lockGps(lv_event_t *e)
+          +{
+          +    bool gpsLocked = lv_obj_has_state(objects.gps_lock_button, LV_STATE_CHECKED);
+          +    THIS->map->setLocked(gpsLocked);
+          +    THIS->db.uiConfig.map_data.follow_gps = gpsLocked;
+          +    THIS->controller->storeUIConfig(THIS->db.uiConfig);
+          +}
+          +
+          +void TFTView_320x240::ui_event_mapBrightnessSlider(lv_event_t *e)
+          +{
+          +    uint32_t br = lv_slider_get_value(objects.map_brightness_slider);
+          +    lv_obj_set_style_bg_color(objects.map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(objects.raw_map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
+          +}
+          +
+          +void TFTView_320x240::ui_event_mapContrastSlider(lv_event_t *e)
+          +{
+          +    uint32_t ct = lv_slider_get_value(objects.map_contrast_slider);
+          +    lv_obj_set_style_opa(objects.raw_map_panel, ct, LV_PART_MAIN);
+          +}
+          +
+          +void TFTView_320x240::ui_event_map_style_dropdown(lv_event_t *e)
+          +{
+          +    static_assert(MapTileSettings::STYLE_NAME_MAX < sizeof(meshtastic_Map::style),
+          +                  "map style must fit into meshtastic_Map.style");
+          +    char style[MapTileSettings::TILE_STYLE_SIZE];
+          +    lv_dropdown_get_selected_str(objects.map_style_dropdown, style, sizeof(style));
+          +    if (strcmp(style, THIS->db.uiConfig.map_data.style) != 0) {
+          +        snprintf(THIS->db.uiConfig.map_data.style, sizeof(THIS->db.uiConfig.map_data.style), "%s", style);
+          +        MapTileSettings::setTileStyle(THIS->db.uiConfig.map_data.style);
+          +        std::string url = THIS->setUrlProvider(THIS->db.uiConfig.map_data.style);
+          +        MapTileSettings::setSaveOK(!url.empty()); // enable SD save if .url exists
+          +        THIS->showUrlInputArea(false);
+          +        THIS->controller->storeUIConfig(THIS->db.uiConfig);
+          +        lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          +        THIS->map->forceRedraw();
+          +    } else {
+          +        // copy current url template into textarea for editing
+          +        THIS->showUrlInputArea(true);
+          +        std::string url =
+          +            THIS->storage ? MapStorage::getUrlProvider(*THIS->storage, MapTileSettings::getPrefix(), style) : std::string();
+          +        lv_textarea_set_text(objects.map_url_textarea, url.c_str());
+          +        lv_group_focus_obj(objects.map_url_textarea);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::ui_event_map_url_dropdown(lv_event_t *e)
+          +{
+          +    char url[128];
+          +    lv_dropdown_get_selected_str(objects.map_url_dropdown, url, sizeof(url));
+          +    if (strcmp(url, _(URL_UNSET)) == 0) {
+          +        lv_textarea_set_text(objects.map_url_textarea, "");
+          +        lv_obj_set_style_border_color(objects.map_url_textarea, lv_color_hex(0xe0e0e0), LV_PART_MAIN | LV_STATE_DEFAULT);
+          +        THIS->showUrlInputArea(true);
+          +    } else {
+          +        uint32_t urlId = lv_dropdown_get_selected(objects.map_url_dropdown);
+          +        TileProvider::selectTemplate(urlId);
+          +        MapTileSettings::setSaveOK(false);
+          +        lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          +        THIS->attribution(TileProvider::url());
+          +        THIS->map->forceRedraw();
+          +    }
+          +}
+          +
+          +/**
+          + * Check if url template is valid
+          + */
+          +void TFTView_320x240::ui_event_map_url_textarea(lv_event_t *e)
+          +{
+          +    lv_event_code_t event_code = lv_event_get_code(e);
+          +    if (event_code == LV_EVENT_KEY) {
+          +        uint32_t *key = (uint32_t *)lv_event_get_param(e);
+          +        if (!key || *key != '\r')
+          +            return;
+          +        event_code = LV_EVENT_READY;
+          +    }
+          +    if (event_code == LV_EVENT_READY) {
+          +        std::string url = lv_textarea_get_text(objects.map_url_textarea);
+          +        if (!url.empty()) {
+          +            bool urlOk = (url.find("https://") == 0 || url.find("http://") == 0) && url.find("{x}") != std::string::npos &&
+          +                         url.find("{y}") != std::string::npos && url.find("{z}") != std::string::npos;
+          +
+          +            if (urlOk) {
+          +                ILOG_DEBUG("using user url template: %s", url.c_str());
+          +                std::string defaultStyle = "default";
+          +                char style[40];
+          +                lv_dropdown_get_selected_str(objects.map_style_dropdown, style, sizeof(style));
+          +                if (strlen(style) > 0) {
+          +                    defaultStyle = style;
+          +                }
+          +                lv_obj_set_style_border_color(objects.map_url_textarea, colorBlueGreen, LV_PART_MAIN | LV_STATE_DEFAULT);
+          +                int entry = TileProvider::addTemplate("URL: " + defaultStyle, url);
+          +                TileProvider::selectTemplate(entry);
+          +                auto providers = TileProvider::providers();
+          +                lv_dropdown_set_options(objects.map_url_dropdown, providers.c_str());
+          +                lv_dropdown_set_selected(objects.map_url_dropdown, entry);
+          +                if (THIS->storage) {
+          +                    if (MapStorage::setUrlProvider(*THIS->storage, MapTileSettings::getPrefix(), defaultStyle.c_str(),
+          +                                                   url.c_str())) {
+          +                        THIS->showUrlInputArea(false);
+          +                        MapTileSettings::setSaveOK(true);
+          +                    } else
+          +                        ILOG_ERROR("failed to write %s/%s/.url: %s", MapTileSettings::getPrefix(), defaultStyle.c_str(),
+          +                                   url.c_str());
+          +                }
+          +                lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          +                lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+          +                THIS->map->forceRedraw();
+          +                THIS->attribution(url);
+          +            } else {
+          +                ILOG_WARN("wrong user url: %s", url.c_str());
+          +                lv_obj_set_style_border_color(objects.map_url_textarea, colorRed, LV_PART_MAIN | LV_STATE_DEFAULT);
+          +                MapTileSettings::setSaveOK(false);
+          +            }
+          +        } else {
+          +            if (lv_dropdown_get_option_count(objects.map_url_dropdown) > 0) {
+          +                lv_obj_set_style_border_color(objects.map_url_textarea, lv_color_hex(0xe0e0e0), LV_PART_MAIN | LV_STATE_DEFAULT);
+          +                lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+          +                THIS->showUrlInputArea(false);
+          +            }
+          +        }
+          +    }
+          +}
+          +
+          +void TFTView_320x240::ui_event_mapNodeButton(lv_event_t *e)
+          +{
+          +#if LV_USE_GESTURE_RECOGNITION
+          +    if (mapDragged)
+          +        return;
+          +#endif
+          +    // navigate to node in node list
+          +    uint32_t nodeNum = (uintptr_t)e->user_data;
+          +    ILOG_DEBUG("map node %08x", nodeNum);
+          +    if (THIS->nodeRecord(nodeNum)) {
+          +        THIS->selectNode(nodeNum);
+          +        THIS->ui_set_active(objects.nodes_button, objects.nodes_panel, objects.top_nodes_panel);
+          +        THIS->syncNodeListPresentation();
+          +        if (THIS->virtualNodeList)
+          +            THIS->virtualNodeList->scrollTo(nodeNum, LV_ANIM_ON);
+          +    }
+          +}
+          +
+          +void TFTView_320x240::showUrlInputArea(bool show)
+          +{
+          +    if (show) {
+          +        lv_obj_remove_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
+          +        lv_obj_add_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
+          +    } else {
+          +        lv_obj_add_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
+          +        lv_obj_remove_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
+          +    }
+          +}
+          +
           +namespace
           +{
           +const char *const tapbacks[] = {"\U0001F44D", "\U0001F44E", "❤",     "\U0001F602",
@@ -2244,7 +2601,7 @@ jobs:
           +        },
           +        LV_EVENT_CLICKED, NULL);
           +
-          +    mapMenu = weatherBox(objects.map_panel, 0, 44, 150, 92, 0x101010);
+          +    mapMenu = weatherBox(objects.map_panel, 0, 44, 150, 136, 0x101010);
           +    lv_obj_add_flag(mapMenu, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
           +    auto item = [this](int y, uint32_t color, lv_event_cb_t cb) {
           +        lv_obj_t *row = weatherBox(mapMenu, 4, y, 142, 40, 0x24292f);
@@ -2264,7 +2621,12 @@ jobs:
           +            l2TripRecord(!trip.recording);
           +        THIS->updateMapTools();
           +    });
-          +    lv_label_set_text(item(48, 0xffffff,
+          +    mapBackText = item(48, 0xffa657, [](lv_event_t *) {
+          +        lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
+          +        THIS->toggleTrackBack();
+          +    });
+          +    lv_label_set_text(mapBackText, LV_SYMBOL_LOOP "  Track back");
+          +    lv_label_set_text(item(92, 0xffffff,
           +                           [](lv_event_t *) {
           +                               lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
           +                               THIS->openTripPage();
@@ -2278,6 +2640,169 @@ jobs:
           +    lv_obj_set_style_radius(mapRec, 8, LV_PART_MAIN);
           +    lv_obj_set_style_pad_hor(mapRec, 8, LV_PART_MAIN);
           +    lv_obj_set_style_pad_ver(mapRec, 4, LV_PART_MAIN);
+          +
+          +    // the way back: an orange line over the trail, a dot at the start and a box saying where to walk
+          +    mapBackLine = lv_line_create(objects.raw_map_panel);
+          +    lv_obj_set_pos(mapBackLine, 0, 0);
+          +    lv_obj_set_size(mapBackLine, LV_PCT(100), LV_PCT(100));
+          +    lv_obj_remove_flag(mapBackLine, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+          +    lv_obj_add_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_set_style_line_width(mapBackLine, 3, LV_PART_MAIN);
+          +    lv_obj_set_style_line_color(mapBackLine, lv_color_hex(0xff8c00), LV_PART_MAIN);
+          +    lv_obj_set_style_line_rounded(mapBackLine, true, LV_PART_MAIN);
+          +    mapStartDot = weatherBox(objects.raw_map_panel, 0, 0, 14, 14, 0x2ea043);
+          +    lv_obj_set_style_radius(mapStartDot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+          +    lv_obj_set_style_border_width(mapStartDot, 2, LV_PART_MAIN);
+          +    lv_obj_set_style_border_color(mapStartDot, lv_color_hex(0xffffff), LV_PART_MAIN);
+          +    lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +
+          +    mapBackBox = weatherBox(objects.map_panel, 0, 0, 176, 46, 0x101010);
+          +    lv_obj_set_align(mapBackBox, LV_ALIGN_BOTTOM_LEFT);
+          +    lv_obj_set_pos(mapBackBox, 4, -4);
+          +    lv_obj_set_style_radius(mapBackBox, 8, LV_PART_MAIN);
+          +    lv_obj_add_flag(mapBackBox, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    mapBackArrow = lv_line_create(mapBackBox);
+          +    lv_obj_set_pos(mapBackArrow, 2, 3);
+          +    lv_obj_set_size(mapBackArrow, 40, 40);
+          +    lv_obj_set_style_line_width(mapBackArrow, 4, LV_PART_MAIN);
+          +    lv_obj_set_style_line_color(mapBackArrow, lv_color_hex(0xffffff), LV_PART_MAIN);
+          +    lv_obj_set_style_line_rounded(mapBackArrow, true, LV_PART_MAIN);
+          +    mapBackDistance = weatherText(mapBackBox, &ui_font_montserrat_14, 0xffa657, LV_ALIGN_TOP_LEFT, 48, 5);
+          +    mapBackTurn = weatherText(mapBackBox, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_LEFT, 48, 24);
+          +}
+          +
+          +static std::string metresText(double metres)
+          +{
+          +    char text[16];
+          +    if (metres < 1000)
+          +        snprintf(text, sizeof(text), "%u m", static_cast<unsigned>(metres + 0.5));
+          +    else
+          +        snprintf(text, sizeof(text), "%.2f km", metres / 1000);
+          +    return text;
+          +}
+          +
+          +void TFTView_320x240::toggleTrackBack(void)
+          +{
+          +    if (trackBack.active()) {
+          +        stopTrackBack();
+          +        return;
+          +    }
+          +    // a copy, so recording may go on meanwhile
+          +    std::vector<int32_t> points(L2_TRACK_POINTS * 2);
+          +    uint32_t version = UINT32_MAX, metres = 0;
+          +    const int count = l2TripTrack(points.data(), L2_TRACK_POINTS, &version, &metres);
+          +    if (count < 2) {
+          +        showToast("No trail yet: use Record trail first");
+          +        return;
+          +    }
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    if (gps.state != 2) {
+          +        showToast("Waiting for GPS, try again");
+          +        return;
+          +    }
+          +    trackBack.start(points.data(), count, gps.latitude, gps.longitude);
+          +    lv_label_set_text(mapBackText, LV_SYMBOL_CLOSE "  Stop track back");
+          +    updateTrackBack();
+          +    drawMapTrack();
+          +}
+          +
+          +void TFTView_320x240::stopTrackBack(void)
+          +{
+          +    trackBack.stop();
+          +    lv_label_set_text(mapBackText, LV_SYMBOL_LOOP "  Track back");
+          +    lv_obj_add_flag(mapBackBox, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_add_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +}
+          +
+          +void TFTView_320x240::updateTrackBack(void)
+          +{
+          +    if (!trackBack.active())
+          +        return;
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    lv_obj_remove_flag(mapBackBox, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(mapBackBox);
+          +    // a poor position would point the wrong way
+          +    if (gps.state != 2 || gps.dop >= 800 || gps.age > 30) {
+          +        lv_label_set_text(mapBackDistance, "Weak GPS");
+          +        lv_label_set_text(mapBackTurn, "Waiting...");
+          +        lv_obj_add_flag(mapBackArrow, LV_OBJ_FLAG_HIDDEN);
+          +        return;
+          +    }
+          +    backLat = gps.latitude;
+          +    backLon = gps.longitude;
+          +    if (trackBack.update(gps.latitude, gps.longitude)) {
+          +        stopTrackBack();
+          +        showToast("You are back at the start");
+          +        return;
+          +    }
+          +    const bool away = trackBack.off > L2TrackBack::c_offRoute;
+          +    lv_obj_set_style_bg_color(mapBackBox, lv_color_hex(away ? 0x8b1a1a : 0x101010), LV_PART_MAIN);
+          +    lv_label_set_text(mapBackDistance,
+          +                      away ? ("OFF ROUTE " + metresText(trackBack.off)).c_str()
+          +                           : ("BACK " + metresText(trackBack.remaining)).c_str());
+          +
+          +    // while walking, directions are seen from the walker; standing still, as on the map (north up)
+          +    const bool walking = gps.speed >= 2;
+          +    const double turn = fmod(trackBack.bearing - (walking ? gps.heading : 0) + 720, 360);
+          +    static const char *const sides[] = {"Go ahead",  "Bear right", "Turn right", "Back right",
+          +                                        "Turn back", "Back left",  "Turn left",  "Bear left"};
+          +    static const char *const winds[] = {"Head north", "Head north-east", "Head east", "Head south-east",
+          +                                        "Head south", "Head south-west", "Head west", "Head north-west"};
+          +    const int eighth = static_cast<int>((turn + 22.5) / 45) % 8;
+          +    lv_label_set_text(mapBackTurn, walking ? sides[eighth] : winds[eighth]);
+          +
+          +    const double a = turn * M_PI / 180;
+          +    auto point = [a](int i, double angle, double radius) {
+          +        THIS->backArrow[i].x = 20 + radius * sin(a + angle);
+          +        THIS->backArrow[i].y = 20 - radius * cos(a + angle);
+          +    };
+          +    point(0, 0, 17);
+          +    point(1, 2.5, 15);
+          +    point(2, 0, 5);
+          +    point(3, -2.5, 15);
+          +    point(4, 0, 17);
+          +    lv_line_set_points(mapBackArrow, backArrow, 5);
+          +    lv_obj_remove_flag(mapBackArrow, LV_OBJ_FLAG_HIDDEN);
+          +}
+          +
+          +void TFTView_320x240::drawTrackBack(void)
+          +{
+          +    int64_t left = 0, top = 0;
+          +    if (!mapBackLine || !trackBack.active() || !map || !map->worldOrigin(left, top)) {
+          +        if (mapBackLine) {
+          +            lv_obj_add_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
+          +            lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +        }
+          +        return;
+          +    }
+          +    const double world = static_cast<double>(static_cast<int64_t>(MapTileSettings::getTileSize())
+          +                                             << MapTileSettings::getZoomLevel());
+          +    backLine.clear();
+          +    auto add = [&](int32_t latitude, int32_t longitude, bool always) {
+          +        const double lat = latitude * 1e-7, lon = longitude * 1e-7;
+          +        const double y = (1.0 - log(tan(M_PI / 4 + lat * M_PI / 360)) / M_PI) / 2;
+          +        lv_point_precise_t point;
+          +        point.x = static_cast<int>(static_cast<int64_t>((lon + 180) / 360 * world) - left);
+          +        point.y = static_cast<int>(static_cast<int64_t>(y * world) - top);
+          +        if (!always && !backLine.empty() && abs(static_cast<int>(point.x - backLine.back().x)) < 3 &&
+          +            abs(static_cast<int>(point.y - backLine.back().y)) < 3)
+          +            return;
+          +        backLine.push_back(point);
+          +    };
+          +    // from here to the next point, then along the trail to the start
+          +    add(backLat, backLon, true);
+          +    for (size_t i = trackBack.next + 1; i-- > 0;)
+          +        add(trackBack.path[2 * i], trackBack.path[2 * i + 1], i == 0);
+          +    lv_line_set_points(mapBackLine, backLine.data(), backLine.size());
+          +    lv_obj_remove_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(mapBackLine);
+          +    lv_obj_set_pos(mapStartDot, static_cast<int>(backLine.back().x) - 7, static_cast<int>(backLine.back().y) - 7);
+          +    lv_obj_remove_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(mapStartDot);
+          +    lv_obj_move_foreground(objects.gps_position_image);
           +}
           +
           +void TFTView_320x240::drawMapTrack(void)
@@ -2286,6 +2811,7 @@ jobs:
           +    if (!mapTrack || !map || trackWorld.size() < 4 || !map->worldOrigin(left, top)) {
           +        if (mapTrack)
           +            lv_obj_add_flag(mapTrack, LV_OBJ_FLAG_HIDDEN);
+          +        drawTrackBack();
           +        return;
           +    }
           +    const int64_t world = static_cast<int64_t>(MapTileSettings::getTileSize()) << MapTileSettings::getZoomLevel();
@@ -2308,6 +2834,7 @@ jobs:
           +    lv_obj_remove_flag(mapTrack, LV_OBJ_FLAG_HIDDEN);
           +    lv_obj_move_foreground(mapTrack);
           +    lv_obj_move_foreground(objects.gps_position_image);
+          +    drawTrackBack();
           +}
           +
           +void TFTView_320x240::updateMapTools(void)
@@ -2329,6 +2856,7 @@ jobs:
           +            trackWorld[2 * i + 1] = static_cast<int32_t>(y * (1 << 30));
           +        }
           +    }
+          +    updateTrackBack();
           +    drawMapTrack(); // also puts it back on top of tiles that have arrived since
           +
           +    L2TripInfo trip;
@@ -2767,6 +3295,8 @@ jobs:
           +        lv_label_set_text(tripFooter, "GPS is off");
           +    else if (trip.gps == 1)
           +        lv_label_set_text(tripFooter, "Searching for GPS...");
+          +    else if (trip.recording && weakDop())
+          +        lv_label_set_text_fmt(tripFooter, "Weak GPS (DOP %u.%u), not recording", weakDop() / 100, weakDop() / 10 % 10);
           +    else if (trip.recording && trip.file[0])
           +        lv_label_set_text_fmt(tripFooter, "REC %u: %s", static_cast<unsigned>(trip.points), trip.file);
           +    else if (trip.recording)
@@ -3428,10 +3958,17 @@ jobs:
           +}
           +
           +void TFTView_320x240::updateQuickPanel(void)
-          +{
+           {
+          -    THIS->map->setZoom(lv_slider_get_value(objects.zoom_slider));
+          -    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          -}
           +    if (!quickPanel || lv_obj_has_flag(quickPanel, LV_OBJ_FLAG_HIDDEN))
           +        return;
-          +
+           
+          -void TFTView_320x240::ui_event_zoomIn(lv_event_t *e)
+          -{
+          -    THIS->map->setZoom(MapTileSettings::getZoomLevel() + 1);
+          -    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
           +    char clock[16] = "--:--";
           +    const time_t now = actTime;
           +    if (VALID_TIME(now))
@@ -3462,10 +3999,13 @@ jobs:
           +    for (const auto &chat : unreadByChat)
           +        unread += chat.second;
           +    lv_label_set_text_fmt(quickInfo, "%d nodes online  -  %d new messages", (int)nodesOnline, unread);
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_zoomOut(lv_event_t *e)
           +void TFTView_320x240::ui_event_quickTile(lv_event_t *e)
-          +{
+           {
+          -    THIS->map->setZoom(MapTileSettings::getZoomLevel() - 1);
+          -    THIS->updateLocationMap(THIS->map->getObjectsOnMap());
           +    static bool longPressed = false; // a long press is followed by a short click on some input devices
           +    const int tile = (uintptr_t)lv_event_get_user_data(e);
           +    const bool longPress = lv_event_get_code(e) == LV_EVENT_LONG_PRESSED;
@@ -3475,12 +4015,21 @@ jobs:
           +    }
           +    longPressed = false;
           +    THIS->quickAction(tile, longPress);
-          +}
-          +
+           }
+           
+          -/**
+          - * Two-finger pinch/spread: one zoom level per PINCH_ZOOM_STEP change of the finger distance
+          - */
+          -void TFTView_320x240::ui_event_mapPinch(lv_event_t *e)
           +void TFTView_320x240::quickAction(int tile, bool longPress)
-          +{
+           {
+          -#if LV_USE_GESTURE_RECOGNITION
+          -    static int applied = 0; // levels already zoomed during the ongoing pinch
+          -    lv_indev_gesture_state_t state = lv_event_get_gesture_state(e, LV_INDEV_GESTURE_PINCH);
+          -    float scale = lv_event_get_pinch_scale(e);
+          -    if (!THIS->map || scale <= 0.0f)
           +    if (!configComplete)
-          +        return;
+                   return;
           +    // WiFi and GPS restart the device, so they need a long press
           +    const bool needsHold = tile == 2 || tile == 3;
           +    if (needsHold != longPress) {
@@ -3488,7 +4037,20 @@ jobs:
           +            lv_label_set_text(quickInfo, "Hold to switch (restarts)");
           +        return;
           +    }
-          +
+           
+          -    int levels = (int)floorf(fabsf(logf(scale)) / logf(PINCH_ZOOM_STEP));
+          -    if (scale < 1.0f)
+          -        levels = -levels;
+          -
+          -    bool ended = state == LV_INDEV_GESTURE_STATE_ENDED;
+          -#ifdef DEBUG_TOUCH_GESTURE
+          -    ILOG_DEBUG("mapPinch state=%d scale=%.2f levels=%d applied=%d zoom=%d redrawComplete=%d", state, scale, levels, applied,
+          -               MapTileSettings::getZoomLevel(), THIS->map->redrawComplete());
+          -#endif
+          -    if (levels != applied && (ended || THIS->map->redrawComplete())) {
+          -        THIS->map->setZoom(MapTileSettings::getZoomLevel() + levels - applied);
+          -        THIS->updateLocationMap(THIS->map->getObjectsOnMap());
+          -        applied = levels;
           +    meshtastic_Config_DeviceConfig &device = db.config.device;
           +    auto buzzer = device.buzzer_mode;
           +    if (tile == 0) {
@@ -3524,17 +4086,27 @@ jobs:
           +            lv_obj_send_event(objects.basic_settings_reboot_button, LV_EVENT_CLICKED, NULL);
           +        }
           +        return;
-          +    }
+               }
+          -    if (ended) {
+          -        applied = 0;
+          -        // swallow the click the release would otherwise send to the first finger's object
+          -        lv_indev_reset((lv_indev_t *)lv_event_get_param(e), NULL);
           +    if (buzzer != device.buzzer_mode) {
           +        device.buzzer_mode = buzzer;
           +        controller->sendConfig(meshtastic_Config_DeviceConfig{device}, ownNode);
-          +    }
+               }
+          -#endif
           +    updateQuickPanel();
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_lockGps(lv_event_t *e)
           +// the first press turns the screen on showing the lock screen, the second one unlocks
           +bool TFTView_320x240::unlockOnWakeKey(void)
-          +{
+           {
+          -    bool gpsLocked = lv_obj_has_state(objects.gps_lock_button, LV_STATE_CHECKED);
+          -    THIS->map->setLocked(gpsLocked);
+          -    THIS->db.uiConfig.map_data.follow_gps = gpsLocked;
+          -    THIS->controller->storeUIConfig(THIS->db.uiConfig);
           +    if (!lockOverlay || lv_obj_has_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN))
           +        return false;
           +    lv_timer_delete(lockTimer);
@@ -3543,11 +4115,15 @@ jobs:
           +    lockOverlay = nullptr;
           +    lockUnread = 0;
           +    return true;
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_mapBrightnessSlider(lv_event_t *e)
           +// keep the unread badges across restarts
           +void TFTView_320x240::syncUnread(void)
-          +{
+           {
+          -    uint32_t br = lv_slider_get_value(objects.map_brightness_slider);
+          -    lv_obj_set_style_bg_color(objects.map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
+          -    lv_obj_set_style_bg_color(objects.raw_map_panel, lv_color_make(br, br, br), LV_PART_MAIN);
           +    static const char *const path = "/l2unread.bin";
           +    if (!messagesRestored)
           +        return;
@@ -3599,10 +4175,13 @@ jobs:
           +    }
           +    file.close();
           +    savedUnread = unreadByChat;
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_mapContrastSlider(lv_event_t *e)
           +void TFTView_320x240::sendReaction(size_t index, const char *emoji)
-          +{
+           {
+          -    uint32_t ct = lv_slider_get_value(objects.map_contrast_slider);
+          -    lv_obj_set_style_opa(objects.raw_map_panel, ct, LV_PART_MAIN);
           +    auto found = chatHistories.find(activeMsgContainer);
           +    if (found == chatHistories.end() || index >= found->second.size())
           +        return;
@@ -3622,29 +4201,81 @@ jobs:
           +    const uint32_t requestId = requests.addRequest(to, ResponseHandler::TextMessageRequest, (void *)(uintptr_t)channelOrNode);
           +    controller->sendThreadedMessage(to, ch, hopLimit, actTime, requestId, usePkc, emoji, replyId, true);
           +    addReaction(replyId, ownNode, emoji);
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_map_style_dropdown(lv_event_t *e)
           +void TFTView_320x240::requestPositionOf(uint32_t nodeNum)
-          +{
+           {
+          -    static_assert(MapTileSettings::STYLE_NAME_MAX < sizeof(meshtastic_Map::style),
+          -                  "map style must fit into meshtastic_Map.style");
+          -    char style[MapTileSettings::TILE_STYLE_SIZE];
+          -    lv_dropdown_get_selected_str(objects.map_style_dropdown, style, sizeof(style));
+          -    if (strcmp(style, THIS->db.uiConfig.map_data.style) != 0) {
+          -        snprintf(THIS->db.uiConfig.map_data.style, sizeof(THIS->db.uiConfig.map_data.style), "%s", style);
+          -        MapTileSettings::setTileStyle(THIS->db.uiConfig.map_data.style);
+          -        std::string url = THIS->setUrlProvider(THIS->db.uiConfig.map_data.style);
+          -        MapTileSettings::setSaveOK(!url.empty()); // enable SD save if .url exists
+          -        THIS->showUrlInputArea(false);
+          -        THIS->controller->storeUIConfig(THIS->db.uiConfig);
+          -        lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          -        THIS->map->forceRedraw();
+          -    } else {
+          -        // copy current url template into textarea for editing
+          -        THIS->showUrlInputArea(true);
+          -        std::string url =
+          -            THIS->storage ? MapStorage::getUrlProvider(*THIS->storage, MapTileSettings::getPrefix(), style) : std::string();
+          -        lv_textarea_set_text(objects.map_url_textarea, url.c_str());
+          -        lv_group_focus_obj(objects.map_url_textarea);
           +    if (nodeNum < c_max_channels) {
           +        showToast("Long press a message to pick a node");
           +        return;
-          +    }
+               }
           +    const bool sent = controller->requestNodePosition(nodeNum, nodeChannel(nodeNum), db.config.lora.hop_limit);
           +    showToast(sent ? "Position requested" : "Position request failed");
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_map_url_dropdown(lv_event_t *e)
           +void TFTView_320x240::cancelReply(void)
-          +{
+           {
+          -    char url[128];
+          -    lv_dropdown_get_selected_str(objects.map_url_dropdown, url, sizeof(url));
+          -    if (strcmp(url, _(URL_UNSET)) == 0) {
+          -        lv_textarea_set_text(objects.map_url_textarea, "");
+          -        lv_obj_set_style_border_color(objects.map_url_textarea, lv_color_hex(0xe0e0e0), LV_PART_MAIN | LV_STATE_DEFAULT);
+          -        THIS->showUrlInputArea(true);
+          -    } else {
+          -        uint32_t urlId = lv_dropdown_get_selected(objects.map_url_dropdown);
+          -        TileProvider::selectTemplate(urlId);
+          -        MapTileSettings::setSaveOK(false);
+          -        lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          -        THIS->attribution(TileProvider::url());
+          -        THIS->map->forceRedraw();
+          -    }
           +    if (!replyPacketId)
           +        return;
           +    replyPacketId = 0;
           +    replyContainer = nullptr;
           +    lv_textarea_set_placeholder_text(objects.message_input_area, _("Enter Text ..."));
-          +}
-          +
+           }
+           
+          -/**
+          - * Check if url template is valid
+          - */
+          -void TFTView_320x240::ui_event_map_url_textarea(lv_event_t *e)
           +void TFTView_320x240::showToast(const char *text)
-          +{
+           {
+          -    lv_event_code_t event_code = lv_event_get_code(e);
+          -    if (event_code == LV_EVENT_KEY) {
+          -        uint32_t *key = (uint32_t *)lv_event_get_param(e);
+          -        if (!key || *key != '\r')
+          -            return;
+          -        event_code = LV_EVENT_READY;
+          -    }
+          -    if (event_code == LV_EVENT_READY) {
+          -        std::string url = lv_textarea_get_text(objects.map_url_textarea);
+          -        if (!url.empty()) {
+          -            bool urlOk = (url.find("https://") == 0 || url.find("http://") == 0) && url.find("{x}") != std::string::npos &&
+          -                         url.find("{y}") != std::string::npos && url.find("{z}") != std::string::npos;
           +    lv_obj_t *label = lv_label_create(lv_layer_top());
           +    lv_obj_set_style_text_font(label, &ui_font_montserrat_14, LV_PART_MAIN);
           +    lv_obj_set_style_bg_color(label, lv_color_black(), LV_PART_MAIN);
@@ -3655,14 +4286,57 @@ jobs:
           +    lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 30);
           +    lv_obj_delete_delayed(label, 2500);
           +}
-          +
+           
+          -            if (urlOk) {
+          -                ILOG_DEBUG("using user url template: %s", url.c_str());
+          -                std::string defaultStyle = "default";
+          -                char style[40];
+          -                lv_dropdown_get_selected_str(objects.map_style_dropdown, style, sizeof(style));
+          -                if (strlen(style) > 0) {
+          -                    defaultStyle = style;
+          -                }
+          -                lv_obj_set_style_border_color(objects.map_url_textarea, colorBlueGreen, LV_PART_MAIN | LV_STATE_DEFAULT);
+          -                int entry = TileProvider::addTemplate("URL: " + defaultStyle, url);
+          -                TileProvider::selectTemplate(entry);
+          -                auto providers = TileProvider::providers();
+          -                lv_dropdown_set_options(objects.map_url_dropdown, providers.c_str());
+          -                lv_dropdown_set_selected(objects.map_url_dropdown, entry);
+          -                if (THIS->storage) {
+          -                    if (MapStorage::setUrlProvider(*THIS->storage, MapTileSettings::getPrefix(), defaultStyle.c_str(),
+          -                                                   url.c_str())) {
+          -                        THIS->showUrlInputArea(false);
+          -                        MapTileSettings::setSaveOK(true);
+          -                    } else
+          -                        ILOG_ERROR("failed to write %s/%s/.url: %s", MapTileSettings::getPrefix(), defaultStyle.c_str(),
+          -                                   url.c_str());
+          -                }
+          -                lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+          -                lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+          -                THIS->map->forceRedraw();
+          -                THIS->attribution(url);
+          -            } else {
+          -                ILOG_WARN("wrong user url: %s", url.c_str());
+          -                lv_obj_set_style_border_color(objects.map_url_textarea, colorRed, LV_PART_MAIN | LV_STATE_DEFAULT);
+          -                MapTileSettings::setSaveOK(false);
+          -            }
+          -        } else {
+          -            if (lv_dropdown_get_option_count(objects.map_url_dropdown) > 0) {
+          -                lv_obj_set_style_border_color(objects.map_url_textarea, lv_color_hex(0xe0e0e0), LV_PART_MAIN | LV_STATE_DEFAULT);
+          -                lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+          -                THIS->showUrlInputArea(false);
+          -            }
+          -        }
+          -    }
           +void TFTView_320x240::ui_event_chatBubble(lv_event_t *e)
           +{
           +    THIS->openMessageMenu(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
-          +}
-          +
+           }
+           
+          -void TFTView_320x240::ui_event_mapNodeButton(lv_event_t *e)
           +void TFTView_320x240::ui_event_popupAction(lv_event_t *e)
-          +{
+           {
+          -#if LV_USE_GESTURE_RECOGNITION
+          -    if (mapDragged)
           +    // ignore events bubbling up from a button to the overlay
           +    if (lv_event_get_target(e) != lv_event_get_current_target(e))
           +        return;
@@ -3675,9 +4349,28 @@ jobs:
           +            THIS->requestPositionOf(channelOrNode);
           +        else
           +            THIS->openEmojiPicker();
-          +        return;
-          +    }
-          +
+                   return;
+          -#endif
+          -    // navigate to node in node list
+          -    uint32_t nodeNum = (uintptr_t)e->user_data;
+          -    ILOG_DEBUG("map node %08x", nodeNum);
+          -    if (THIS->nodeRecord(nodeNum)) {
+          -        THIS->selectNode(nodeNum);
+          -        THIS->ui_set_active(objects.nodes_button, objects.nodes_panel, objects.top_nodes_panel);
+          -        THIS->syncNodeListPresentation();
+          -        if (THIS->virtualNodeList)
+          -            THIS->virtualNodeList->scrollTo(nodeNum, LV_ANIM_ON);
+               }
+          -}
+           
+          -void TFTView_320x240::showUrlInputArea(bool show)
+          -{
+          -    if (show) {
+          -        lv_obj_remove_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
+          -        lv_obj_add_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
+          -    } else {
+          -        lv_obj_add_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
+          -        lv_obj_remove_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
           +    if (action >= actInsert && action < actTapback) {
           +        lv_obj_t *field = lv_obj_has_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN) ? objects.message_input_area
           +                                                                                 : lv_keyboard_get_textarea(objects.keyboard);
@@ -3700,15 +4393,13 @@ jobs:
           +        }
           +    } else if (action == actCancelReply) {
           +        THIS->cancelReply();
-          +    }
+               }
           +    lv_obj_delete_async(THIS->popup);
           +    THIS->popup = nullptr;
-          +}
-          +
+           }
+           
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
-           {
-               uint32_t nodeNum = (uintptr_t)e->user_data;
-          @@ -5419,6 +7856,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +8037,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -3716,7 +4407,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +7867,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +8048,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -3724,7 +4415,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +8220,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +8401,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -3738,7 +4429,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +8568,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +8749,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -3764,7 +4455,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +8618,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +8799,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -3772,7 +4463,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,22 +8626,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,22 +8807,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -3823,7 +4514,7 @@ jobs:
                lv_obj_add_flag(textLabel, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE |
                                                         LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_label_set_text(textLabel, buf);
-          @@ -6189,10 +8671,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +8852,76 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -3901,7 +4592,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +8790,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +8971,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -3917,7 +4608,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +9128,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +9309,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -3943,7 +4634,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +9190,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +9371,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -3951,7 +4642,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +9670,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +9851,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -3959,7 +4650,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +9859,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +10040,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -3983,7 +4674,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +9884,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +10065,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -4000,7 +4691,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7714,7 +10306,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
+          @@ -7714,7 +10487,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
                    std::tm date_tm{};
                    localtime_r(&local, &date_tm);
                    if (!update)
@@ -4009,7 +4700,7 @@ jobs:
                    else
                        return strftime(buf, 20, "%R\n", &date_tm);
                } else
-          @@ -7865,7 +10457,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +10638,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -4018,7 +4709,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +10477,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +10658,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -4027,7 +4718,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7918,20 +10510,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7918,20 +10691,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                GroupGuard group_guard(defaultPanelGroup);
            
                ILOG_DEBUG("newMessage: from:0x%08x, to:0x%08x, ch:%d, time:%d", from, to, ch, msgTime);
@@ -4052,7 +4743,7 @@ jobs:
                    container = channelGroup[ch];
                } else { // message for us
                    container = messages[from];
-          @@ -7942,20 +10525,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7942,20 +10706,51 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                    container = newMessageContainer(from, to, ch);
                }
            
@@ -4107,7 +4798,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +10608,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +10789,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -4116,7 +4807,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +10699,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +10880,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -4125,7 +4816,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +10708,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +10889,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -4135,7 +4826,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +10764,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +10945,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -4174,7 +4865,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +10846,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +11027,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -4209,7 +4900,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +10880,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +11061,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -4273,7 +4964,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +10946,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +11127,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -4282,7 +4973,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +11006,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +11187,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -4294,7 +4985,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +11779,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +11960,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -5473,10 +6164,10 @@ jobs:
                /// Return millis() when the last GPS fix occurred (0 = never)
           diff --git a/src/L2Trip.cpp b/src/L2Trip.cpp
           new file mode 100644
-          index 0000000..8677bb4
+          index 0000000..07a18e1
           --- /dev/null
           +++ b/src/L2Trip.cpp
-          @@ -0,0 +1,309 @@
+          @@ -0,0 +1,312 @@
           +// Today's trip and the recording of a track to the SD card (GPX)
           +#include "L2Trip.h"
           +#include <esp_attr.h>
@@ -5672,7 +6363,7 @@ jobs:
           +            lastFix = gpsStatus->getLastFixMillis();
           +            const uint32_t dop = gpsStatus->getDOP(); // in hundredths, 0 if unknown
           +            const double lat = gpsStatus->getLatitude() * 1e-7, lon = gpsStatus->getLongitude() * 1e-7;
-          +            if (dop < 600 && (lat != 0 || lon != 0)) {
+          +            if (dop < 800 && (lat != 0 || lon != 0)) {
           +                const double before = meter.stats.distance + meter.stats.climb + meter.stats.descent;
           +                meter.feed(lat, lon, gpsStatus->getAltitude(), lastFix);
           +                changed |= meter.stats.distance + meter.stats.climb + meter.stats.descent != before;
@@ -5696,8 +6387,11 @@ jobs:
           +    // not while booting: the task's stack comes out of the RAM that mounting the SD card needs
           +    if (millis() < 30000 || safeMode)
           +        return;
-          +    if (!started.exchange(true))
-          +        xTaskCreate(run, "trip", 6144, NULL, 1, NULL);
+          +    // out of memory: try again at the next call
+          +    if (!started.exchange(true) && xTaskCreate(run, "trip", 6144, NULL, 1, NULL) != pdPASS) {
+          +        LOG_WARN("Trip: no memory for the task");
+          +        started = false;
+          +    }
           +}
           +} // namespace
           +
