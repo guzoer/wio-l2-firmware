@@ -140,10 +140,10 @@ jobs:
           +} // namespace l2files
           diff --git a/include/comms/L2Trip.h b/include/comms/L2Trip.h
           new file mode 100644
-          index 0000000..bc93c3e
+          index 0000000..9e88f0a
           --- /dev/null
           +++ b/include/comms/L2Trip.h
-          @@ -0,0 +1,47 @@
+          @@ -0,0 +1,59 @@
           +#pragma once
           +// Today's trip, counted and recorded by the firmware (src/L2Trip.h there has the same structure)
           +#include <cstdint>
@@ -188,6 +188,18 @@ jobs:
           +// the track of the recording, for the map: copies up to `max` points (latitude, longitude * 1e7) if
           +// `version` is out of date and returns how many; returns -1 if nothing changed
           +int l2TripTrack(int32_t *latlon, uint32_t max, uint32_t *version, uint32_t *metres);
+          +// places marked on the map: kept in the internal memory, with a copy in trips/places.gpx on the card
+          +#define L2_PLACES 20
+          +struct L2Place {
+          +    char name[16];
+          +    int32_t latitude, longitude; // degrees * 1e7
+          +    uint32_t time;               // when marked, 0 if unknown
+          +};
+          +// `list` has room for L2_PLACES, oldest first; returns how many there are
+          +uint32_t l2Places(L2Place *list);
+          +// saves a place as `kind`, or "kind 2" and so on; `name` (16) receives it. false if the list is full
+          +bool l2PlaceAdd(const char *kind, int32_t latitude, int32_t longitude, char *name);
+          +void l2PlaceDelete(uint32_t index);
           +// true after the device crashed three times in a row while starting: our extras stay off
           +bool l2SafeMode(void);
           +}
@@ -464,12 +476,13 @@ jobs:
                bool locked = false; // map follows GPS location
           diff --git a/include/graphics/view/TFT/L2TrackBack.h b/include/graphics/view/TFT/L2TrackBack.h
           new file mode 100644
-          index 0000000..acd2daa
+          index 0000000..3d402b5
           --- /dev/null
           +++ b/include/graphics/view/TFT/L2TrackBack.h
-          @@ -0,0 +1,126 @@
+          @@ -0,0 +1,195 @@
           +#pragma once
-          +// Follows a recorded trail from where you are back to its first point
+          +// Follows a recorded trail from where you are back to its first point,
+          +// or on to a marked place, along the trail or straight at it
           +#include <math.h>
           +#include <stddef.h>
           +#include <stdint.h>
@@ -481,18 +494,21 @@ jobs:
           +    static constexpr double c_reached = 20;  // metres: this point is done
           +    static constexpr double c_offRoute = 40; // metres from the trail
           +    static constexpr size_t c_skip = 8;      // points looked ahead, for short cuts
+          +    static constexpr double c_near = 50;     // metres: a place this close to the trail is on it
           +
           +    std::vector<int32_t> path; // latitude, longitude * 1e7, in the order recorded
           +    size_t next = 0;           // the point to walk to, counting down to 0
           +    double off = 0;            // metres from the trail
           +    double remaining = 0;      // metres to the start
           +    double bearing = 0;        // degrees from north to where to walk
+          +    bool direct = false;       // straight at path[0], not along a trail
           +
           +    bool active() const { return path.size() >= 4; }
           +    void stop() { std::vector<int32_t>().swap(path); }
           +
           +    void start(const int32_t *points, size_t count, int32_t lat, int32_t lon)
           +    {
+          +        direct = false;
           +        path.assign(points, points + 2 * count);
           +        // the newest point close by; a loop may pass the start and the end at the same place
           +        size_t best = 0;
@@ -510,11 +526,76 @@ jobs:
           +        update(lat, lon);
           +    }
           +
+          +    void startDirect(int32_t placeLat, int32_t placeLon, int32_t lat, int32_t lon)
+          +    {
+          +        direct = true;
+          +        path = {placeLat, placeLon, placeLat, placeLon};
+          +        next = 0;
+          +        off = 0;
+          +        update(lat, lon);
+          +    }
+          +
+          +    // the part of the trail between here and a place, in either direction; false if the place is not on it
+          +    bool startTo(const int32_t *points, size_t count, int32_t placeLat, int32_t placeLon, int32_t lat, int32_t lon)
+          +    {
+          +        if (count < 2)
+          +            return false;
+          +        // where on the trail we are: the newest point close by, else the nearest
+          +        size_t here = 0;
+          +        double nearest = 1e12;
+          +        for (size_t i = count; i-- > 0;) {
+          +            const double d = between(lat, lon, points[2 * i], points[2 * i + 1]);
+          +            if (d < nearest) {
+          +                nearest = d;
+          +                here = i;
+          +            }
+          +            if (d < 30)
+          +                break;
+          +        }
+          +        // of the times the trail passed the place, the one fewest points away
+          +        size_t there = count, apart = count;
+          +        for (size_t i = 0; i < count; i++) {
+          +            const size_t steps = i > here ? i - here : here - i;
+          +            if (steps < apart && between(placeLat, placeLon, points[2 * i], points[2 * i + 1]) < c_near) {
+          +                there = i;
+          +                apart = steps;
+          +            }
+          +        }
+          +        if (there == count)
+          +            return false;
+          +        // not the first point within reach but the closest of that visit
+          +        const size_t step = there > here ? 1 : static_cast<size_t>(-1);
+          +        while (there + step < count && // below zero wraps around to a large number
+          +               between(placeLat, placeLon, points[2 * (there + step)], points[2 * (there + step) + 1]) <
+          +                   between(placeLat, placeLon, points[2 * there], points[2 * there + 1]))
+          +            there += step;
+          +        std::vector<int32_t> part = {placeLat, placeLon}; // it ends at the mark itself
+          +        const size_t toHere = there <= here ? here - there : there - here;
+          +        for (size_t k = 0; k <= toHere; k++) {
+          +            const size_t i = there <= here ? there + k : there - k;
+          +            part.push_back(points[2 * i]);
+          +            part.push_back(points[2 * i + 1]);
+          +        }
+          +        start(part.data(), part.size() / 2, lat, lon);
+          +        return true;
+          +    }
+          +
           +    // true when the start has been reached
           +    bool update(int32_t lat, int32_t lon)
           +    {
           +        if (!active())
           +            return false;
+          +        if (direct) {
+          +            remaining = distance(0, lat, lon);
+          +            if (remaining < c_reached)
+          +                return true;
+          +            double east, north;
+          +            offset(lat, lon, path[0], path[1], east, north);
+          +            bearing = atan2(east, north) * 180 / c_pi;
+          +            if (bearing < 0)
+          +                bearing += 360;
+          +            return false;
+          +        }
           +        const size_t count = path.size() / 2;
           +        const size_t low = next > c_skip ? next - c_skip : 0;
           +        for (size_t i = low; i <= next; i++) {
@@ -595,7 +676,7 @@ jobs:
           +    }
           +};
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..ec6715e 100644
+          index be3a290..617765e 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
           @@ -1,4 +1,13 @@
@@ -620,7 +701,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +543,211 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +543,223 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -689,6 +770,18 @@ jobs:
           +    void createMapTools(void);
           +    void updateMapTools(void); // twice a second while the map is shown
           +    void drawMapTrack(void);
+          +    // places marked on the map
+          +    void markHere(void);
+          +    void openPlaces(void);
+          +    void goToPlace(uint32_t index);
+          +    void startGuidance(bool alongTrail);
+          +    lv_obj_t *overlayBox(bool tapCloses);
+          +    lv_obj_t *placeOverlay = nullptr, *mapGoalName = nullptr;
+          +    std::string goalName; // empty: following the trail back to its start
+          +    std::string pendingGoal;
+          +    int32_t markLat = 0, markLon = 0;
+          +    int32_t goalLat = 0, goalLon = 0;
+          +    uint32_t placeIndex = 0;
           +    void updateHeading(void); // the position marker is an arrow while moving
           +    void drawHeading(void);
           +    lv_obj_t *mapHeading = nullptr, *mapHeadingLine = nullptr;
@@ -1358,7 +1451,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..4b19e9c 100644
+          index e67738a..04572a8 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1679,7 +1772,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3625,209 +3842,2893 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
+          @@ -3625,209 +3842,3125 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
                }
            }
            
@@ -2662,7 +2755,7 @@ jobs:
           +        },
           +        LV_EVENT_CLICKED, NULL);
           +
-          +    mapMenu = weatherBox(objects.map_panel, 0, 44, 150, 136, 0x101010);
+          +    mapMenu = weatherBox(objects.map_panel, 46, 1, 150, 214, 0x101010);
           +    lv_obj_add_flag(mapMenu, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
           +    auto item = [this](int y, uint32_t color, lv_event_cb_t cb) {
           +        lv_obj_t *row = weatherBox(mapMenu, 4, y, 142, 40, 0x24292f);
@@ -2670,7 +2763,19 @@ jobs:
           +        lv_obj_add_event_cb(row, cb, LV_EVENT_CLICKED, NULL);
           +        return weatherText(row, &lv_font_montserrat_16, color, LV_ALIGN_LEFT_MID, 10, 0);
           +    };
-          +    mapRecordText = item(4, 0xffffff, [](lv_event_t *) {
+          +    lv_label_set_text(item(2, 0xffffff,
+          +                           [](lv_event_t *) {
+          +                               lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
+          +                               THIS->markHere();
+          +                           }),
+          +                      LV_SYMBOL_PLUS "  Mark here");
+          +    lv_label_set_text(item(44, 0xffffff,
+          +                           [](lv_event_t *) {
+          +                               lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
+          +                               THIS->openPlaces();
+          +                           }),
+          +                      LV_SYMBOL_DIRECTORY "  My places");
+          +    mapRecordText = item(86, 0xffffff, [](lv_event_t *) {
           +        L2TripInfo trip;
           +        l2TripGet(&trip);
           +        lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
@@ -2684,12 +2789,12 @@ jobs:
           +            THIS->startTrail();
           +        THIS->updateMapTools();
           +    });
-          +    mapBackText = item(48, 0xffa657, [](lv_event_t *) {
+          +    mapBackText = item(128, 0xffa657, [](lv_event_t *) {
           +        lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
           +        THIS->toggleTrackBack();
           +    });
           +    lv_label_set_text(mapBackText, LV_SYMBOL_LOOP "  Track back");
-          +    lv_label_set_text(item(92, 0xffffff,
+          +    lv_label_set_text(item(170, 0xffffff,
           +                           [](lv_event_t *) {
           +                               lv_obj_add_flag(THIS->mapMenu, LV_OBJ_FLAG_HIDDEN);
           +                               THIS->openTripPage();
@@ -2718,6 +2823,14 @@ jobs:
           +    lv_obj_set_style_border_width(mapStartDot, 2, LV_PART_MAIN);
           +    lv_obj_set_style_border_color(mapStartDot, lv_color_hex(0xffffff), LV_PART_MAIN);
           +    lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +
+          +    mapGoalName = weatherText(objects.raw_map_panel, &ui_font_montserrat_14, 0xffffff, LV_ALIGN_TOP_LEFT, 0, 0);
+          +    lv_obj_set_style_bg_color(mapGoalName, lv_color_hex(0x101010), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_opa(mapGoalName, LV_OPA_COVER, LV_PART_MAIN);
+          +    lv_obj_set_style_radius(mapGoalName, 6, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_hor(mapGoalName, 6, LV_PART_MAIN);
+          +    lv_obj_set_style_pad_ver(mapGoalName, 2, LV_PART_MAIN);
+          +    lv_obj_add_flag(mapGoalName, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_IGNORE_LAYOUT));
           +
           +    // direction of movement, over the position marker
           +    mapHeading = weatherBox(objects.raw_map_panel, 0, 0, 28, 28, 0xffffff);
@@ -2756,6 +2869,206 @@ jobs:
           +    return text;
           +}
           +
+          +static lv_obj_t **openOverlay = nullptr;
+          +
+          +static void closeOverlay(lv_event_t *)
+          +{
+          +    if (openOverlay && *openOverlay) {
+          +        lv_obj_delete_async(*openOverlay);
+          +        *openOverlay = nullptr;
+          +    }
+          +}
+          +
+          +// a screen over everything, gone again with closeOverlay
+          +lv_obj_t *TFTView_320x240::overlayBox(bool tapCloses)
+          +{
+          +    openOverlay = &placeOverlay;
+          +    closeOverlay(nullptr);
+          +    placeOverlay = weatherBox(objects.main_screen, 0, 0, 320, 240, 0x000000);
+          +    lv_obj_set_style_radius(placeOverlay, 0, LV_PART_MAIN);
+          +    lv_obj_add_flag(placeOverlay, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    if (tapCloses) {
+          +        lv_obj_set_style_bg_opa(placeOverlay, 200, LV_PART_MAIN);
+          +        lv_obj_add_event_cb(placeOverlay, closeOverlay, LV_EVENT_CLICKED, NULL);
+          +    }
+          +    lv_obj_move_foreground(placeOverlay);
+          +    return placeOverlay;
+          +}
+          +
+          +static lv_obj_t *placeButton(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color, const char *text, lv_event_cb_t cb,
+          +                             intptr_t data = 0)
+          +{
+          +    lv_obj_t *button = weatherBox(parent, x, y, w, h, color);
+          +    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, reinterpret_cast<void *>(data));
+          +    lv_label_set_text(weatherText(button, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_CENTER, 0, 0), text);
+          +    return button;
+          +}
+          +
+          +static const char *const c_placeKinds[] = {"Car", "Home", "Camp", "Water", "Post", "Spot"};
+          +
+          +void TFTView_320x240::markHere(void)
+          +{
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    if (gps.state < 2 || (gps.state == 2 && (gps.dop >= 800 || gps.age > 30))) {
+          +        showToast(gps.state == 0 ? "Turn GPS on first" : "Weak GPS, try again");
+          +        return;
+          +    }
+          +    markLat = gps.latitude; // where we were when asked, not when the name was picked
+          +    markLon = gps.longitude;
+          +    lv_obj_t *dialog = weatherBox(overlayBox(true), 27, 40, 266, 164, 0x161b22);
+          +    lv_obj_add_flag(dialog, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_label_set_text(weatherText(dialog, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 12), "Save this spot as");
+          +    for (int i = 0; i < 6; i++)
+          +        placeButton(
+          +            dialog, 10 + (i % 3) * 84, 46 + (i / 3) * 54, 78, 46, 0x24292f, c_placeKinds[i],
+          +            [](lv_event_t *e) {
+          +                const char *kind = c_placeKinds[reinterpret_cast<intptr_t>(lv_event_get_user_data(e))];
+          +                char name[16] = "";
+          +                if (l2PlaceAdd(kind, THIS->markLat, THIS->markLon, name))
+          +                    THIS->showToast((std::string("Saved: ") + name).c_str());
+          +                else
+          +                    THIS->showToast("List full: delete a place first");
+          +                closeOverlay(nullptr);
+          +            },
+          +            i);
+          +}
+          +
+          +void TFTView_320x240::openPlaces(void)
+          +{
+          +    L2Place places[L2_PLACES];
+          +    const uint32_t count = l2Places(places);
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +
+          +    lv_obj_t *page = overlayBox(false);
+          +    lv_label_set_text(weatherText(page, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 12, 10), "My places");
+          +    lv_label_set_text_fmt(weatherText(page, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_TOP_RIGHT, -58, 12), "%u of %d",
+          +                          (unsigned)count, L2_PLACES);
+          +    placeButton(page, 270, 4, 44, 32, 0x24292f, "X", closeOverlay);
+          +
+          +    lv_obj_t *list = weatherBox(page, 0, 40, 320, 178, 0x000000);
+          +    lv_obj_add_flag(list, LV_OBJ_FLAG_SCROLLABLE);
+          +    lv_obj_set_scroll_dir(list, LV_DIR_VER);
+          +    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          +                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+          +    static const char *const winds[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+          +    for (uint32_t row = 0; row < count; row++) {
+          +        const uint32_t i = count - 1 - row; // newest first
+          +        lv_obj_t *card = weatherBox(list, 6, static_cast<int>(row) * 50, 308, 46, 0x161b22);
+          +        lv_obj_add_flag(card, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+          +        lv_label_set_text(weatherText(card, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_LEFT, 10, 5), places[i].name);
+          +        if (places[i].time) {
+          +            const time_t when = places[i].time;
+          +            std::tm date{};
+          +            localtime_r(&when, &date);
+          +            lv_label_set_text_fmt(weatherText(card, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_BOTTOM_LEFT, 10, -4),
+          +                                  "%d %s %02d:%02d", date.tm_mday, months[date.tm_mon], date.tm_hour, date.tm_min);
+          +        }
+          +        if (gps.state >= 2) {
+          +            L2TrackBack way;
+          +            way.startDirect(places[i].latitude, places[i].longitude, gps.latitude, gps.longitude);
+          +            const double metres = L2TrackBack::between(gps.latitude, gps.longitude, places[i].latitude, places[i].longitude);
+          +            const int eighth = static_cast<int>((way.bearing + 22.5) / 45) % 8;
+          +            lv_label_set_text_fmt(weatherText(card, &ui_font_montserrat_16, 0xffa657, LV_ALIGN_RIGHT_MID, -10, 0), "%s  %s",
+          +                                  metresText(metres).c_str(), metres < L2TrackBack::c_reached ? "here" : winds[eighth]);
+          +        }
+          +        lv_obj_add_event_cb(
+          +            card, [](lv_event_t *e) { THIS->goToPlace(reinterpret_cast<intptr_t>(lv_event_get_user_data(e))); },
+          +            LV_EVENT_SHORT_CLICKED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+          +        lv_obj_add_event_cb(
+          +            card,
+          +            [](lv_event_t *e) {
+          +                THIS->placeIndex = reinterpret_cast<intptr_t>(lv_event_get_user_data(e));
+          +                L2Place places[L2_PLACES];
+          +                if (THIS->placeIndex >= l2Places(places))
+          +                    return;
+          +                lv_obj_t *dialog = weatherBox(THIS->overlayBox(true), 30, 60, 260, 116, 0x161b22);
+          +                lv_obj_add_flag(dialog, LV_OBJ_FLAG_CLICKABLE);
+          +                lv_label_set_text_fmt(weatherText(dialog, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 14),
+          +                                      "Delete %s?", places[THIS->placeIndex].name);
+          +                placeButton(dialog, 12, 58, 112, 42, 0x8b1a1a, "Delete", [](lv_event_t *) {
+          +                    l2PlaceDelete(THIS->placeIndex);
+          +                    THIS->openPlaces();
+          +                });
+          +                placeButton(dialog, 136, 58, 112, 42, 0x24292f, "Keep", [](lv_event_t *) { THIS->openPlaces(); });
+          +            },
+          +            LV_EVENT_LONG_PRESSED, reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+          +    }
+          +    lv_label_set_text(weatherText(page, &ui_font_montserrat_14, 0x8b949e, LV_ALIGN_BOTTOM_MID, 0, -3),
+          +                      count ? "Tap: go there   Hold: delete" : "No places yet: use Mark here");
+          +}
+          +
+          +// asks how to get there if the recorded trail passes the place
+          +void TFTView_320x240::goToPlace(uint32_t index)
+          +{
+          +    L2Place places[L2_PLACES];
+          +    if (index >= l2Places(places))
+          +        return;
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    if (gps.state < 2) {
+          +        showToast("Waiting for GPS, try again");
+          +        return;
+          +    }
+          +    goalLat = places[index].latitude;
+          +    goalLon = places[index].longitude;
+          +    pendingGoal = places[index].name; // guidance under way goes on until a way is chosen
+          +
+          +    std::vector<int32_t> points(L2_TRACK_POINTS * 2);
+          +    uint32_t version = UINT32_MAX, metres = 0;
+          +    L2TripTrail trail;
+          +    l2TripTrail(&trail);
+          +    const int count = l2TripTrack(points.data(), L2_TRACK_POINTS, &version, &metres);
+          +    L2TrackBack way;
+          +    const bool onTrail = count >= 2 && way.startTo(points.data(), count, goalLat, goalLon, gps.latitude, gps.longitude);
+          +
+          +    if (!onTrail) {
+          +        startGuidance(false);
+          +        return;
+          +    }
+          +    const double straight = L2TrackBack::between(gps.latitude, gps.longitude, goalLat, goalLon);
+          +    lv_obj_t *dialog = weatherBox(overlayBox(true), 30, 45, 260, 150, 0x161b22);
+          +    lv_obj_add_flag(dialog, LV_OBJ_FLAG_CLICKABLE);
+          +    lv_label_set_text_fmt(weatherText(dialog, &ui_font_montserrat_16, 0xffffff, LV_ALIGN_TOP_MID, 0, 12), "Go to %s",
+          +                          pendingGoal.c_str());
+          +    placeButton(dialog, 12, 44, 236, 44, 0xd9691a, ("Follow trail  " + metresText(way.remaining)).c_str(), [](lv_event_t *) {
+          +        closeOverlay(nullptr);
+          +        THIS->startGuidance(true);
+          +    });
+          +    placeButton(dialog, 12, 96, 236, 44, 0x24292f, ("Straight line  " + metresText(straight)).c_str(), [](lv_event_t *) {
+          +        closeOverlay(nullptr);
+          +        THIS->startGuidance(false);
+          +    });
+          +}
+          +
+          +void TFTView_320x240::startGuidance(bool alongTrail)
+          +{
+          +    L2GpsInfo gps;
+          +    l2GpsGet(&gps);
+          +    closeOverlay(nullptr);
+          +    if (gps.state < 2) {
+          +        showToast("Waiting for GPS, try again");
+          +        return;
+          +    }
+          +    if (alongTrail) {
+          +        std::vector<int32_t> points(L2_TRACK_POINTS * 2);
+          +        uint32_t version = UINT32_MAX, metres = 0;
+          +        const int count = l2TripTrack(points.data(), L2_TRACK_POINTS, &version, &metres);
+          +        alongTrail = count >= 2 && trackBack.startTo(points.data(), count, goalLat, goalLon, gps.latitude, gps.longitude);
+          +    }
+          +    if (!alongTrail)
+          +        trackBack.startDirect(goalLat, goalLon, gps.latitude, gps.longitude);
+          +    goalName = pendingGoal;
+          +    lv_label_set_text(mapBackText, LV_SYMBOL_CLOSE "  Stop guidance");
+          +    lv_obj_set_style_line_color(mapBackLine, lv_color_hex(0x8a2be2), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(mapStartDot, lv_color_hex(0x8a2be2), LV_PART_MAIN);
+          +    lv_label_set_text(mapGoalName, goalName.c_str());
+          +    updateTrackBack();
+          +    drawMapTrack();
+          +}
+          +
           +void TFTView_320x240::toggleTrackBack(void)
           +{
           +    if (trackBack.active()) {
@@ -2779,6 +3092,9 @@ jobs:
           +        return;
           +    }
           +    trackBack.start(points.data(), count, gps.latitude, gps.longitude);
+          +    goalName.clear();
+          +    lv_obj_set_style_line_color(mapBackLine, lv_color_hex(0xff8c00), LV_PART_MAIN);
+          +    lv_obj_set_style_bg_color(mapStartDot, lv_color_hex(0x2ea043), LV_PART_MAIN);
           +    lv_label_set_text(mapBackText, LV_SYMBOL_CLOSE "  Stop track back");
           +    updateTrackBack();
           +    drawMapTrack();
@@ -2840,6 +3156,8 @@ jobs:
           +    lv_obj_add_flag(mapBackBox, LV_OBJ_FLAG_HIDDEN);
           +    lv_obj_add_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
           +    lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_add_flag(mapGoalName, LV_OBJ_FLAG_HIDDEN);
+          +    goalName.clear();
           +}
           +
           +void TFTView_320x240::updateTrackBack(void)
@@ -2860,15 +3178,16 @@ jobs:
           +    backLat = gps.latitude;
           +    backLon = gps.longitude;
           +    if (trackBack.update(gps.latitude, gps.longitude)) {
+          +        const std::string arrived = goalName.empty() ? "You are back at the start" : "Arrived: " + goalName;
           +        stopTrackBack();
-          +        showToast("You are back at the start");
+          +        showToast(arrived.c_str());
           +        return;
           +    }
           +    const bool away = trackBack.off > L2TrackBack::c_offRoute;
           +    lv_obj_set_style_bg_color(mapBackBox, lv_color_hex(away ? 0x8b1a1a : 0x101010), LV_PART_MAIN);
           +    lv_label_set_text(mapBackDistance,
           +                      away ? ("OFF ROUTE " + metresText(trackBack.off)).c_str()
-          +                           : ("BACK " + metresText(trackBack.remaining)).c_str());
+          +                           : ((goalName.empty() ? std::string("BACK") : goalName) + " " + metresText(trackBack.remaining)).c_str());
           +
           +    // while walking, directions are seen from the walker; standing still, as on the map (north up)
           +    const bool walking = gps.speed >= 2;
@@ -2901,6 +3220,7 @@ jobs:
           +        if (mapBackLine) {
           +            lv_obj_add_flag(mapBackLine, LV_OBJ_FLAG_HIDDEN);
           +            lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
+          +            lv_obj_add_flag(mapGoalName, LV_OBJ_FLAG_HIDDEN);
           +        }
           +        return;
           +    }
@@ -2928,6 +3248,11 @@ jobs:
           +    lv_obj_set_pos(mapStartDot, static_cast<int>(backLine.back().x) - 7, static_cast<int>(backLine.back().y) - 7);
           +    lv_obj_remove_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
           +    lv_obj_move_foreground(mapStartDot);
+          +    if (!goalName.empty()) {
+          +        lv_obj_set_pos(mapGoalName, static_cast<int>(backLine.back().x) - 20, static_cast<int>(backLine.back().y) + 10);
+          +        lv_obj_remove_flag(mapGoalName, LV_OBJ_FLAG_HIDDEN);
+          +        lv_obj_move_foreground(mapGoalName);
+          +    }
           +    lv_obj_move_foreground(objects.gps_position_image);
           +}
           +
@@ -4737,7 +5062,7 @@ jobs:
            }
            
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
-          @@ -5419,6 +8320,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +8552,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -4745,7 +5070,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +8331,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +8563,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -4753,7 +5078,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +8684,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +8916,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -4767,7 +5092,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +9032,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +9264,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -4793,7 +5118,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +9082,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +9314,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -4801,7 +5126,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,22 +9090,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,22 +9322,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -4852,7 +5177,7 @@ jobs:
                lv_obj_add_flag(textLabel, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE |
                                                         LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_label_set_text(textLabel, buf);
-          @@ -6189,10 +9135,77 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +9367,77 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -4931,7 +5256,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +9255,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +9487,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -4947,7 +5272,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +9593,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +9825,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -4973,7 +5298,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +9655,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +9887,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -4981,7 +5306,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +10135,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +10367,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -4989,7 +5314,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +10324,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +10556,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -5013,7 +5338,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +10349,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +10581,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -5030,7 +5355,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7714,7 +10771,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
+          @@ -7714,7 +11003,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
                    std::tm date_tm{};
                    localtime_r(&local, &date_tm);
                    if (!update)
@@ -5039,7 +5364,7 @@ jobs:
                    else
                        return strftime(buf, 20, "%R\n", &date_tm);
                } else
-          @@ -7865,7 +10922,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +11154,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -5048,7 +5373,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +10942,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +11174,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -5057,7 +5382,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7918,20 +10975,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7918,20 +11207,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                GroupGuard group_guard(defaultPanelGroup);
            
                ILOG_DEBUG("newMessage: from:0x%08x, to:0x%08x, ch:%d, time:%d", from, to, ch, msgTime);
@@ -5082,7 +5407,7 @@ jobs:
                    container = channelGroup[ch];
                } else { // message for us
                    container = messages[from];
-          @@ -7942,20 +10990,53 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7942,20 +11222,53 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                    container = newMessageContainer(from, to, ch);
                }
            
@@ -5139,7 +5464,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +11075,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +11307,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -5148,7 +5473,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +11166,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +11398,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -5157,7 +5482,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +11175,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +11407,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -5167,7 +5492,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +11231,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +11463,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -5206,7 +5531,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +11313,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +11545,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -5241,7 +5566,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +11347,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +11579,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -5305,7 +5630,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +11413,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +11645,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -5314,7 +5639,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +11473,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +11705,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -5326,7 +5651,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +12246,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +12478,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -6510,17 +6835,19 @@ jobs:
                /// Return millis() when the last GPS fix occurred (0 = never)
           diff --git a/src/L2Trip.cpp b/src/L2Trip.cpp
           new file mode 100644
-          index 0000000..6a56b8c
+          index 0000000..421d889
           --- /dev/null
           +++ b/src/L2Trip.cpp
-          @@ -0,0 +1,418 @@
+          @@ -0,0 +1,560 @@
           +// Today's trip and the recording of a track to the SD card (GPX)
           +#include "L2Trip.h"
           +#include <esp_attr.h>
           +#include <esp_heap_caps.h>
           +#include <esp_system.h>
+          +#include "FSCommon.h"
           +#include "GPSStatus.h"
           +#include "L2TripCore.h"
+          +#include "SPILock.h"
           +#include "configuration.h"
           +#include "gps/RTC.h"
           +#include "mesh/NodeDB.h"
@@ -6932,12 +7259,152 @@ jobs:
           +    loaded = true; // nothing of the old numbers is wanted back
           +    saveToday();
           +}
+          +
+          +namespace
+          +{
+          +constexpr const char *PLACES_FILE = "/prefs/l2places.bin";
+          +constexpr const char *PLACES_GPX = "/sdcard/trips/places.gpx";
+          +
+          +// after an erase the internal list is gone: take it back from the card
+          +uint32_t importPlaces(L2Place *list)
+          +{
+          +    uint32_t count = 0;
+          +    FILE *file = fopen(PLACES_GPX, "rb");
+          +    if (!file)
+          +        return 0;
+          +    char text[200];
+          +    while (count < L2_PLACES && fgets(text, sizeof(text), file)) {
+          +        const char *lat = strstr(text, "<wpt lat=\""), *lon = strstr(text, "lon=\""), *name = strstr(text, "<name>");
+          +        const char *end = name ? strstr(name, "</name>") : nullptr;
+          +        if (!lat || !lon || !end)
+          +            continue;
+          +        L2Place &place = list[count++];
+          +        place = L2Place();
+          +        place.latitude = static_cast<int32_t>(lround(strtod(lat + 10, nullptr) * 1e7));
+          +        place.longitude = static_cast<int32_t>(lround(strtod(lon + 5, nullptr) * 1e7));
+          +        size_t length = end - (name + 6);
+          +        if (length >= sizeof(place.name))
+          +            length = sizeof(place.name) - 1;
+          +        memcpy(place.name, name + 6, length);
+          +        struct tm utc = {};
+          +        const char *time = strstr(text, "<time>");
+          +        if (time && sscanf(time + 6, "%d-%d-%dT%d:%d:%d", &utc.tm_year, &utc.tm_mon, &utc.tm_mday, &utc.tm_hour, &utc.tm_min,
+          +                           &utc.tm_sec) == 6) {
+          +            // days since 1970 of a date in UTC, without depending on the time zone
+          +            const int year = utc.tm_year - (utc.tm_mon <= 2), era = year / 400, yoe = year - era * 400;
+          +            const int doy = (153 * (utc.tm_mon + (utc.tm_mon > 2 ? -3 : 9)) + 2) / 5 + utc.tm_mday - 1;
+          +            const long days = era * 146097L + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+          +            place.time = days * 86400L + utc.tm_hour * 3600 + utc.tm_min * 60 + utc.tm_sec;
+          +        }
+          +    }
+          +    fclose(file);
+          +    return count;
+          +}
+          +
+          +void exportPlaces(const L2Place *list, uint32_t count)
+          +{
+          +    mkdir(FOLDER, 0777);
+          +    FILE *file = fopen(PLACES_GPX, "wb");
+          +    if (!file)
+          +        return; // no card
+          +    fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"Wio L2\" "
+          +          "xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
+          +          file);
+          +    for (uint32_t i = 0; i < count; i++) {
+          +        char when[40] = "";
+          +        const time_t time = list[i].time;
+          +        struct tm utc;
+          +        if (time && gmtime_r(&time, &utc))
+          +            strftime(when, sizeof(when), "<time>%Y-%m-%dT%H:%M:%SZ</time>", &utc);
+          +        fprintf(file, "<wpt lat=\"%.7f\" lon=\"%.7f\">%s<name>%s</name></wpt>\n", list[i].latitude * 1e-7,
+          +                list[i].longitude * 1e-7, when, list[i].name);
+          +    }
+          +    fputs("</gpx>\n", file);
+          +    fclose(file);
+          +}
+          +
+          +void savePlaces(const L2Place *list, uint32_t count)
+          +{
+          +#ifdef FSCom
+          +    {
+          +        concurrency::LockGuard guard(spiLock);
+          +        FSCom.mkdir("/prefs");
+          +        FSCom.remove(PLACES_FILE);
+          +        auto out = FSCom.open(PLACES_FILE, FILE_O_WRITE);
+          +        if (out) {
+          +            out.write(reinterpret_cast<const uint8_t *>(list), count * sizeof(L2Place));
+          +            out.close();
+          +        }
+          +    }
+          +#endif
+          +    exportPlaces(list, count);
+          +}
+          +} // namespace
+          +
+          +extern "C" uint32_t l2Places(L2Place *list)
+          +{
+          +    uint32_t count = 0;
+          +#ifdef FSCom
+          +    {
+          +        concurrency::LockGuard guard(spiLock);
+          +        if (FSCom.exists(PLACES_FILE)) {
+          +            auto in = FSCom.open(PLACES_FILE, FILE_O_READ);
+          +            if (in) {
+          +                while (count < L2_PLACES &&
+          +                       in.read(reinterpret_cast<uint8_t *>(&list[count]), sizeof(L2Place)) == sizeof(L2Place))
+          +                    list[count++].name[sizeof(list[0].name) - 1] = 0;
+          +                in.close();
+          +            }
+          +            return count;
+          +        }
+          +    }
+          +#endif
+          +    return importPlaces(list);
+          +}
+          +
+          +extern "C" bool l2PlaceAdd(const char *kind, int32_t latitude, int32_t longitude, char *name)
+          +{
+          +    L2Place list[L2_PLACES];
+          +    const uint32_t count = l2Places(list);
+          +    if (count >= L2_PLACES)
+          +        return false;
+          +    L2Place &place = list[count];
+          +    place = L2Place();
+          +    place.latitude = latitude;
+          +    place.longitude = longitude;
+          +    place.time = getValidTime(RTCQualityFromNet);
+          +    // the first number not in use
+          +    for (int number = 1; number <= L2_PLACES + 1; number++) {
+          +        if (number == 1)
+          +            snprintf(place.name, sizeof(place.name), "%s", kind);
+          +        else
+          +            snprintf(place.name, sizeof(place.name), "%s %d", kind, number);
+          +        uint32_t i = 0;
+          +        while (i < count && strcmp(list[i].name, place.name) != 0)
+          +            i++;
+          +        if (i == count)
+          +            break;
+          +    }
+          +    strcpy(name, place.name);
+          +    savePlaces(list, count + 1);
+          +    return true;
+          +}
+          +
+          +extern "C" void l2PlaceDelete(uint32_t index)
+          +{
+          +    L2Place list[L2_PLACES];
+          +    uint32_t count = l2Places(list);
+          +    if (index >= count)
+          +        return;
+          +    memmove(list + index, list + index + 1, (count - index - 1) * sizeof(L2Place));
+          +    savePlaces(list, count - 1);
+          +}
           diff --git a/src/L2Trip.h b/src/L2Trip.h
           new file mode 100644
-          index 0000000..6a2fce1
+          index 0000000..6b332a7
           --- /dev/null
           +++ b/src/L2Trip.h
-          @@ -0,0 +1,50 @@
+          @@ -0,0 +1,62 @@
           +#pragma once
           +#include <stdint.h>
           +
@@ -6982,6 +7449,18 @@ jobs:
           +// the track of the recording, for the map: copies up to `max` points (latitude, longitude * 1e7) if
           +// `version` is out of date and returns how many; returns -1 if nothing changed
           +int l2TripTrack(int32_t *latlon, uint32_t max, uint32_t *version, uint32_t *metres);
+          +// places marked on the map: kept in the internal memory, with a copy in trips/places.gpx on the card
+          +#define L2_PLACES 20
+          +struct L2Place {
+          +    char name[16];
+          +    int32_t latitude, longitude; // degrees * 1e7
+          +    uint32_t time;               // when marked, 0 if unknown
+          +};
+          +// `list` has room for L2_PLACES, oldest first; returns how many there are
+          +uint32_t l2Places(L2Place *list);
+          +// saves a place as `kind`, or "kind 2" and so on; `name` (16) receives it. false if the list is full
+          +bool l2PlaceAdd(const char *kind, int32_t latitude, int32_t longitude, char *name);
+          +void l2PlaceDelete(uint32_t index);
           +// true after the device crashed three times in a row while starting: our extras stay off
           +bool l2SafeMode(void);
           +}
