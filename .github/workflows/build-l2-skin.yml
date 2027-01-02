@@ -595,7 +595,7 @@ jobs:
           +    }
           +};
           diff --git a/include/graphics/view/TFT/TFTView_320x240.h b/include/graphics/view/TFT/TFTView_320x240.h
-          index be3a290..67ebdb0 100644
+          index be3a290..ec6715e 100644
           --- a/include/graphics/view/TFT/TFTView_320x240.h
           +++ b/include/graphics/view/TFT/TFTView_320x240.h
           @@ -1,4 +1,13 @@
@@ -620,7 +620,7 @@ jobs:
                void newMessage(uint32_t from, uint32_t to, uint8_t ch, const char *msg, uint32_t &msgtime, bool restore = true) override;
                void restoreMessage(const LogMessage &msg) override;
                void removeNode(uint32_t nodeNum) override;
-          @@ -533,6 +543,205 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+          @@ -533,6 +543,211 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
                static void ui_event_mapContrastSlider(lv_event_t *e);
                static void ui_event_mapNodeButton(lv_event_t *e);
                static void ui_event_chatNodeButton(lv_event_t *e);
@@ -689,6 +689,12 @@ jobs:
           +    void createMapTools(void);
           +    void updateMapTools(void); // twice a second while the map is shown
           +    void drawMapTrack(void);
+          +    void updateHeading(void); // the position marker is an arrow while moving
+          +    void drawHeading(void);
+          +    lv_obj_t *mapHeading = nullptr, *mapHeadingLine = nullptr;
+          +    lv_point_precise_t headingPoints[5];
+          +    int headingDegrees = -1; // of the movement, -1 while standing still
+          +    int headingHold = 0;
           +    void startTrail(void); // asks first if there is a trail to continue
           +    lv_obj_t *trailAsk = nullptr, *trailAskText = nullptr;
           +    void toggleTrackBack(void);
@@ -1352,7 +1358,7 @@ jobs:
           +
           +#endif
           diff --git a/source/graphics/TFT/TFTView_320x240.cpp b/source/graphics/TFT/TFTView_320x240.cpp
-          index e67738a..14346fe 100644
+          index e67738a..4b19e9c 100644
           --- a/source/graphics/TFT/TFTView_320x240.cpp
           +++ b/source/graphics/TFT/TFTView_320x240.cpp
           @@ -2,6 +2,9 @@
@@ -1673,7 +1679,7 @@ jobs:
                    }
                } else if (event_code == LV_EVENT_KEY) {
                    const void *param = lv_event_get_param(e);
-          @@ -3625,209 +3842,2839 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
+          @@ -3625,209 +3842,2893 @@ void TFTView_320x240::ui_event_backup_restore_radio_button(lv_event_t *e)
                }
            }
            
@@ -2713,6 +2719,18 @@ jobs:
           +    lv_obj_set_style_border_color(mapStartDot, lv_color_hex(0xffffff), LV_PART_MAIN);
           +    lv_obj_add_flag(mapStartDot, LV_OBJ_FLAG_HIDDEN);
           +
+          +    // direction of movement, over the position marker
+          +    mapHeading = weatherBox(objects.raw_map_panel, 0, 0, 28, 28, 0xffffff);
+          +    lv_obj_set_style_radius(mapHeading, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+          +    lv_obj_add_flag(mapHeading, lv_obj_flag_t(LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_IGNORE_LAYOUT));
+          +    mapHeadingLine = lv_line_create(mapHeading);
+          +    lv_obj_set_pos(mapHeadingLine, 0, 0);
+          +    lv_obj_set_size(mapHeadingLine, 28, 28);
+          +    lv_obj_remove_flag(mapHeadingLine, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+          +    lv_obj_set_style_line_width(mapHeadingLine, 4, LV_PART_MAIN);
+          +    lv_obj_set_style_line_color(mapHeadingLine, lv_color_hex(0xcd5403), LV_PART_MAIN);
+          +    lv_obj_set_style_line_rounded(mapHeadingLine, true, LV_PART_MAIN);
+          +
           +    mapBackBox = weatherBox(objects.map_panel, 0, 0, 176, 46, 0x101010);
           +    lv_obj_set_align(mapBackBox, LV_ALIGN_BOTTOM_LEFT);
           +    lv_obj_set_pos(mapBackBox, 4, -4);
@@ -2920,6 +2938,7 @@ jobs:
           +        if (mapTrack)
           +            lv_obj_add_flag(mapTrack, LV_OBJ_FLAG_HIDDEN);
           +        drawTrackBack();
+          +        drawHeading();
           +        return;
           +    }
           +    const int64_t world = static_cast<int64_t>(MapTileSettings::getTileSize()) << MapTileSettings::getZoomLevel();
@@ -2943,6 +2962,46 @@ jobs:
           +    lv_obj_move_foreground(mapTrack);
           +    lv_obj_move_foreground(objects.gps_position_image);
           +    drawTrackBack();
+          +    drawHeading();
+          +}
+          +
+          +void TFTView_320x240::updateHeading(void)
+          +{
+          +    // asking keeps the receiver awake: not with the screen off
+          +    L2GpsInfo gps{};
+          +    if (!displaydriver->isPowersaving())
+          +        l2GpsGet(&gps);
+          +    if (gps.state == 2 && gps.speed >= 2 && gps.dop < 800 && gps.age <= 5) {
+          +        headingDegrees = gps.heading % 360;
+          +        headingHold = 10; // 5 s, so that a slow step does not make it flicker
+          +    } else if (headingHold) {
+          +        headingHold--;
+          +    } else {
+          +        headingDegrees = -1;
+          +    }
+          +}
+          +
+          +void TFTView_320x240::drawHeading(void)
+          +{
+          +    if (!mapHeading)
+          +        return;
+          +    lv_obj_t *marker = objects.gps_position_image;
+          +    if (headingDegrees < 0 || lv_obj_has_flag(marker, LV_OBJ_FLAG_HIDDEN)) {
+          +        lv_obj_add_flag(mapHeading, LV_OBJ_FLAG_HIDDEN);
+          +        return;
+          +    }
+          +    static const double angle[5] = {0, 2.45, 0, -2.45, 0}, radius[5] = {12, 11, 3, 11, 12};
+          +    const double a = headingDegrees * M_PI / 180;
+          +    for (int i = 0; i < 5; i++) {
+          +        headingPoints[i].x = 14 + radius[i] * sin(a + angle[i]);
+          +        headingPoints[i].y = 14 - radius[i] * cos(a + angle[i]);
+          +    }
+          +    lv_line_set_points(mapHeadingLine, headingPoints, 5);
+          +    // the marker stands at (4, 10) of its image
+          +    lv_obj_set_pos(mapHeading, lv_obj_get_style_x(marker, LV_PART_MAIN) + 4 - 14,
+          +                   lv_obj_get_style_y(marker, LV_PART_MAIN) + 10 - 14);
+          +    lv_obj_remove_flag(mapHeading, LV_OBJ_FLAG_HIDDEN);
+          +    lv_obj_move_foreground(mapHeading);
           +}
           +
           +void TFTView_320x240::updateMapTools(void)
@@ -2964,6 +3023,7 @@ jobs:
           +            trackWorld[2 * i + 1] = static_cast<int32_t>(y * (1 << 30));
           +        }
           +    }
+          +    updateHeading();
           +    updateTrackBack();
           +    drawMapTrack(); // also puts it back on top of tiles that have arrived since
           +
@@ -4677,7 +4737,7 @@ jobs:
            }
            
            void TFTView_320x240::ui_event_chatNodeButton(lv_event_t *e)
-          @@ -5419,6 +8266,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5419,6 +8320,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                        channelGroup[ch] = nullptr;
                    }
                    chats.erase(ch);
@@ -4685,7 +4745,7 @@ jobs:
                } else {
                    uint32_t nodeNum = channelOrNode;
                    if (state == MeshtasticView::eRunning) {
-          @@ -5429,6 +8277,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
+          @@ -5429,6 +8331,7 @@ void TFTView_320x240::eraseChat(uint32_t channelOrNode)
                    lv_obj_delete(messages.at(nodeNum));
                    messages.erase(nodeNum);
                    chats.erase(nodeNum);
@@ -4693,7 +4753,7 @@ jobs:
                    requestNodeListPresentation(nodeStore.setActiveChat(nodeNum, false));
                }
            }
-          @@ -5781,7 +8630,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+          @@ -5781,7 +8684,12 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
                    }
                    case eBackupRestore: {
                        uint32_t option = lv_dropdown_get_selected(objects.settings_backup_restore_dropdown);
@@ -4707,7 +4767,7 @@ jobs:
                            THIS->backup(option);
                        } else if (lv_obj_has_state(objects.settings_restore_checkbox, LV_STATE_CHECKED)) {
                            THIS->restore(option);
-          @@ -6124,8 +8978,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
+          @@ -6124,8 +9032,24 @@ void TFTView_320x240::handleAddMessage(char *msg)
                    if (msg[i] == CR_REPLACEMENT)
                        msg[i] = '\n';
            
@@ -4733,7 +4793,7 @@ jobs:
            }
            
            /**
-          @@ -6158,6 +9028,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6158,6 +9082,7 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_remove_flag(hiddenPanel, LV_OBJ_FLAG_SCROLLABLE);
                lv_obj_set_style_radius(hiddenPanel, 0, LV_PART_MAIN);
                add_style_panel_style(hiddenPanel);
@@ -4741,7 +4801,7 @@ jobs:
            
                lv_obj_set_style_border_width(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_left(hiddenPanel, 0, LV_PART_MAIN);
-          @@ -6165,22 +9036,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6165,22 +9090,43 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                lv_obj_set_style_pad_top(hiddenPanel, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(hiddenPanel, 0, LV_PART_MAIN);
                hiddenPanel->user_data = reinterpret_cast<void *>(static_cast<uintptr_t>(entry.requestId));
@@ -4792,7 +4852,7 @@ jobs:
                lv_obj_add_flag(textLabel, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE |
                                                         LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_label_set_text(textLabel, buf);
-          @@ -6189,10 +9081,77 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
+          @@ -6189,10 +9135,77 @@ lv_obj_t *TFTView_320x240::createChatBubble(lv_obj_t *container, const ChatHisto
                    add_style_chat_message_style(textLabel);
                } else {
                    add_style_new_message_style(textLabel);
@@ -4871,7 +4931,7 @@ jobs:
                switch (entry.status) {
                case LogMessage::eHeard:
                    lv_obj_set_style_border_color(textLabel, colorYellow, LV_PART_MAIN);
-          @@ -6242,6 +9201,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
+          @@ -6242,6 +9255,15 @@ void TFTView_320x240::evacuateChatFocus(lv_obj_t *target, bool suppressFocusEffe
            void TFTView_320x240::appendChatEntry(lv_obj_t *container, ChatHistory::Entry entry)
            {
                auto &history = chatHistories[container];
@@ -4887,7 +4947,7 @@ jobs:
                const size_t previousFirst = history.first();
                const bool visible = messagesRestored && container == activeMsgContainer && activePanel == objects.messages_panel;
                const bool ownMessage = entry.sent && entry.status == LogMessage::eNone;
-          @@ -6571,6 +9539,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
+          @@ -6571,6 +9593,25 @@ void TFTView_320x240::updatePosition(uint32_t nodeNum, int32_t lat, int32_t lon,
                    shownAltitude = int32_t(float(shownAltitude) * 3.28084);
            
                if (nodeNum == ownNode) {
@@ -4913,7 +4973,7 @@ jobs:
                    char buf[64];
                    const int latTotal = static_cast<int>(round(lat * 1e-7 * 3600));
                    const int lonTotal = static_cast<int>(round(lon * 1e-7 * 3600));
-          @@ -6614,6 +9601,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
+          @@ -6614,6 +9655,7 @@ void TFTView_320x240::updateMetrics(uint32_t nodeNum, const meshtastic_DeviceMet
            
                if (nodeNum == ownNode &&
                    ((metrics.has_battery_level && metrics.battery_level != 0) || (metrics.has_voltage && metrics.voltage != 0))) {
@@ -4921,7 +4981,7 @@ jobs:
                    char buf[16];
                    if (metrics.battery_level <= 100)
                        sprintf(buf, "%d%%", metrics.battery_level);
-          @@ -7093,6 +10081,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
+          @@ -7093,6 +10135,7 @@ void TFTView_320x240::purgeNode(uint32_t nodeNum)
                if (chat != chats.end()) {
                    lv_obj_delete(chat->second);
                    chats.erase(chat);
@@ -4929,7 +4989,7 @@ jobs:
                    updateActiveChats();
                }
                removeFromMap(nodeNum);
-          @@ -7281,8 +10270,23 @@ void TFTView_320x240::blankScreen(bool enable)
+          @@ -7281,8 +10324,23 @@ void TFTView_320x240::blankScreen(bool enable)
            void TFTView_320x240::screenSaving(bool enabled)
            {
                if (enabled) {
@@ -4953,7 +5013,7 @@ jobs:
                    // switch the keyboard indev to mainButtons now; the SCREEN_LOAD_START handler will
                    // add blank_screen_button to the group and focus it once the screen starts loading
                    setInputGroup(groups.mainButtons);
-          @@ -7291,14 +10295,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+          @@ -7291,14 +10349,13 @@ void TFTView_320x240::screenSaving(bool enabled)
                    screenLocked = true;
                    screenUnlockRequest = false;
                } else {
@@ -4970,7 +5030,7 @@ jobs:
                        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
                        if (activeSettings != eNone) {
                            lv_event_t e = {.code = LV_EVENT_CLICKED};
-          @@ -7714,7 +10717,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
+          @@ -7714,7 +10771,7 @@ uint32_t TFTView_320x240::timestamp(char *buf, uint32_t datetime, bool update)
                    std::tm date_tm{};
                    localtime_r(&local, &date_tm);
                    if (!update)
@@ -4979,7 +5039,7 @@ jobs:
                    else
                        return strftime(buf, 20, "%R\n", &date_tm);
                } else
-          @@ -7865,7 +10868,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7865,7 +10922,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_t *container = lv_obj_create(objects.messages_panel);
                lv_obj_remove_style_all(container);
                lv_obj_set_width(container, lv_pct(100));
@@ -4988,7 +5048,7 @@ jobs:
                lv_obj_set_x(container, 0);
                lv_obj_set_y(container, 0);
                lv_obj_set_align(container, LV_ALIGN_TOP_MID);
-          @@ -7885,7 +10888,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
+          @@ -7885,7 +10942,7 @@ lv_obj_t *TFTView_320x240::newMessageContainer(uint32_t from, uint32_t to, uint8
                lv_obj_set_style_pad_right(container, 6, LV_PART_MAIN);
                lv_obj_set_style_pad_top(container, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_bottom(container, 0, LV_PART_MAIN);
@@ -4997,7 +5057,7 @@ jobs:
                lv_obj_set_style_pad_column(container, 0, LV_PART_MAIN);
            
                // store new message container
-          @@ -7918,20 +10921,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7918,20 +10975,11 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                GroupGuard group_guard(defaultPanelGroup);
            
                ILOG_DEBUG("newMessage: from:0x%08x, to:0x%08x, ch:%d, time:%d", from, to, ch, msgTime);
@@ -5022,7 +5082,7 @@ jobs:
                    container = channelGroup[ch];
                } else { // message for us
                    container = messages[from];
-          @@ -7942,20 +10936,53 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
+          @@ -7942,20 +10990,53 @@ void TFTView_320x240::newMessage(uint32_t from, uint32_t to, uint8_t ch, const c
                    container = newMessageContainer(from, to, ch);
                }
            
@@ -5079,7 +5139,7 @@ jobs:
                        }
                        lv_obj_add_flag(container, LV_OBJ_FLAG_HIDDEN);
                    }
-          @@ -7994,6 +11021,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
+          @@ -7994,6 +11075,8 @@ void TFTView_320x240::newMessage(uint32_t nodeNum, lv_obj_t *container, uint8_t
             */
            void TFTView_320x240::restoreMessage(const LogMessage &msg)
            {
@@ -5088,7 +5148,7 @@ jobs:
                //((uint8_t *)msg.bytes)[msg._size] = 0;
                // ILOG_DEBUG("restoring msg from:0x%08x, to:0x%08x, ch:%d, time:%d, status:%d, trash:%d, size:%d, '%s'", msg.from, msg.to,
                //           msg.ch, msg.time, (int)msg.status, msg.trashFlag, msg._size, msg.bytes);
-          @@ -8083,7 +11112,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8083,7 +11166,7 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                // ChatsButton
                lv_obj_t *chatBtn = lv_button_create(parent_obj);
                lv_obj_set_pos(chatBtn, 0, 0);
@@ -5097,7 +5157,7 @@ jobs:
                lv_obj_add_flag(chatBtn, lv_obj_flag_t(LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS));
                lv_obj_remove_flag(chatBtn, LV_OBJ_FLAG_SCROLLABLE);
                add_style_home_button_style(chatBtn);
-          @@ -8092,7 +11121,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8092,7 +11175,8 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                lv_obj_set_style_border_width(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_x(chatBtn, 1, LV_PART_MAIN);
                lv_obj_set_style_shadow_offset_y(chatBtn, 2, LV_PART_MAIN);
@@ -5107,7 +5167,7 @@ jobs:
                lv_obj_set_style_pad_left(chatBtn, 3, LV_PART_MAIN);
                lv_obj_set_style_pad_right(chatBtn, 0, LV_PART_MAIN);
                lv_obj_set_style_pad_top(chatBtn, 0, LV_PART_MAIN);
-          @@ -8147,6 +11177,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
+          @@ -8147,6 +11231,38 @@ void TFTView_320x240::addChat(uint32_t from, uint32_t to, uint8_t ch)
                    }
                }
            
@@ -5146,7 +5206,7 @@ jobs:
                chats[index] = chatBtn;
                updateActiveChats();
            
-          @@ -8197,10 +11259,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
+          @@ -8197,10 +11313,30 @@ void TFTView_320x240::notifyMessagesRestored(void)
            void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, const char *name)
            {
                if (name) {
@@ -5181,7 +5241,7 @@ jobs:
                    if (to == UINT32_MAX)
                        objects.msg_popup_button->user_data = (void *)(uint32_t)ch; // store the channel in the button's data
                    else
-          @@ -8211,14 +11293,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
+          @@ -8211,14 +11347,63 @@ void TFTView_320x240::showMessagePopup(uint32_t from, uint32_t to, uint8_t ch, c
                        lv_display_trigger_activity(NULL);
            
                    lv_group_focus_obj(objects.msg_popup_button);
@@ -5245,7 +5305,7 @@ jobs:
            /**
             * @brief Display messages of a group channel
             *
-          @@ -8228,6 +11359,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
+          @@ -8228,6 +11413,8 @@ void TFTView_320x240::showMessages(uint8_t ch)
            {
                if (!messagesRestored) {
                    // display message restoration progress banner
@@ -5254,7 +5314,7 @@ jobs:
                    lv_obj_remove_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
                    lv_group_focus_obj(objects.msg_popup_button);
                    return;
-          @@ -8286,6 +11419,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
+          @@ -8286,6 +11473,11 @@ void TFTView_320x240::showMessages(uint32_t nodeNum)
            void TFTView_320x240::showKeyboard(lv_obj_t *textArea)
            {
                lv_area_t text_coords, kb_coords;
@@ -5266,7 +5326,7 @@ jobs:
                lv_obj_get_coords(textArea, &text_coords);
                lv_obj_get_coords(objects.keyboard, &kb_coords);
                uint32_t kb_h = kb_coords.y2 - kb_coords.y1;
-          @@ -9054,6 +12192,18 @@ bool TFTView_320x240::updateSDCard(void)
+          @@ -9054,6 +12246,18 @@ bool TFTView_320x240::updateSDCard(void)
                    storage = createStorage().release();
            
                ILOG_DEBUG("init SDCard");
@@ -5517,10 +5577,10 @@ jobs:
                    driver->display->last_activity_time -= 60 * 60 * 24 * 365;
                }
           diff --git a/source/graphics/map/MapPanel.cpp b/source/graphics/map/MapPanel.cpp
-          index 4b5843d..4ffde8a 100644
+          index 4b5843d..6686fb0 100644
           --- a/source/graphics/map/MapPanel.cpp
           +++ b/source/graphics/map/MapPanel.cpp
-          @@ -141,8 +141,22 @@ void MapPanel::redraw(void)
+          @@ -141,6 +141,18 @@ void MapPanel::redraw(void)
            /**
             * draw a pin/pos at home location and current GPS location
             */
@@ -5538,11 +5598,16 @@ jobs:
           +
            void MapPanel::drawLocation(void)
            {
-          +    if (overlay)
-          +        overlay();
                if (gpsPositionImage) {
-                   auto it = tiles.find(HASH(current.xTile, current.yTile));
-                   if (it != tiles.end()) {
+          @@ -171,6 +183,8 @@ void MapPanel::drawLocation(void)
+                   lv_label_set_text(objects.map_location_label, buf);
+                   lv_obj_move_foreground(objects.map_location_label);
+               }
+          +    if (overlay) // last, so it can follow the markers just placed
+          +        overlay();
+           }
+           
+           /**
           MUI_PATCH_END
           git -C "$UI" apply --whitespace=nowarn "$RUNNER_TEMP/mui.patch"
           git -C "$UI" diff --stat
